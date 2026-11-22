@@ -31,8 +31,12 @@ Two guards keep the learned price from eating itself, because a sample is
 cheaper character, which grants more. `MAX_PASS_INPUT_CHARS` (8,192) caps one pass whatever the
 rate says, and the 12-sample window is what lets a slow sample age out instead of latching — a
 maximum without a window is a ratchet that winds one way. A pass that consumed its grant and
-committed nothing now records its bound (`wall / grant`, never optimistic) on **every** failure
-out of the pass body, not only where the ceiling raises; before this, a curator that died before
+committed nothing records its bound (`wall / grant` — a lower bound, since the slice was never
+finished) on a failure out of the pass body rather than only where the ceiling raises, but only once
+the run's route has actually answered a provider completion over that grant: a pass that died in its
+scope query or lost its credential at the first request spent no turn, so it re-raises and files
+nothing, because a millisecond row over a full grant is cheaper than reality and a cheap row evicts a
+dearer sample from the 12-row window. Before this, a curator that died before
 its first checkpoint taught the price nothing and the next tick recomputed the same grant and
 died identically.
 

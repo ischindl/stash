@@ -95,10 +95,15 @@ async def price(key: str) -> tuple[float, str]:
 async def observe(key: str, characters: int, seconds: float) -> None:
     """Record what one pass cost, as one sample `price` may later read.
 
-    Callers that did not finish the pass pass a lower bound instead of a measurement:
-    `wall / grant` over a pass the wall cut is never cheaper than the truth, so the
-    sample can only make the next grant smaller. Each caller says which it is where it
-    calls, because the row itself carries only the arithmetic.
+    The row carries arithmetic only, so what a row may claim is the caller's business.
+    A caller whose pass never had a provider answer measured nothing and must not call:
+    its milliseconds over a whole grant are an order of magnitude cheaper than reality.
+    A caller that consumed turns and did not finish its slice passes a lower bound
+    instead of a measurement - `wall / grant` over a slice the pass never finished is a
+    floor on the cost of a character. Because `price` answers the maximum of the window,
+    a bound can raise the price when the pass genuinely was slow and can leave it
+    unchanged, and a cheap row can never lower that maximum today; its only power is to
+    push a dearer sample out of the window, and that eviction is the defect.
     """
     if characters <= 0:
         raise ValueError(f"a calibration sample needs characters, got {characters}")

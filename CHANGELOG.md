@@ -132,9 +132,11 @@ everything before it is captured in git history (`git log`), not here.
   fill rule asked the whole batch's minimum of every document it considered — so a pass
   that could have carried five files carried one, and paid its fixed model-turn cost for
   it. 40 such passes in a day moved 7,8 seconds of feed position. A pass now prices
-  itself from the passes that route actually ran, and its own measured cost is recorded
-  even when the pass dies before it can commit — the failure that taught nothing was how
-  the wrong price survived. A self-hoster can also say how many catch-up passes a lane
+  itself from the passes that route actually ran, and the wall of a pass that died before it
+  could commit is recorded too — as the lower bound it is, and only once that route had
+  answered a provider turn over the granted slice. A failure before the first answer spent
+  nothing worth measuring and files no row; a failure that spent its turns and left no
+  sample behind is how the wrong price survived. A self-hoster can also say how many catch-up passes a lane
   may chain per day (`CURATOR_CATCHUP_PASSES`, default 8): on your own model box those
   hours are your inference, and the number was not adjustable before. What a pass is
   *allowed* to spend is unchanged — this is throughput, not a new entitlement.

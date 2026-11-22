@@ -409,11 +409,22 @@ price correctable in the other direction: `price` answers the maximum of the las
 `SAMPLE_WINDOW` (12) samples, so a slow pass cannot be averaged away but does age out, and the test
 that a 13th sample ends the oldest one's effect is what distinguishes a window from a latch. And a
 pass that consumed its grant and committed nothing must still be recorded: the wall's own seconds over
-the granted slice is a lower bound on the price of a character, never an optimistic one, which is why
-`run` observes it on every failure out of the pass body (`except (Exception, asyncio.CancelledError)`,
-shielded so a cancelled pass can still write) rather than only where the ceiling raises — a failure
-that leaves no sample is a price that never corrects, and the next tick recomputes the same grant and
-dies identically. The meter line a committed pass prints now carries `seconds_per_character=` (what
+the granted slice is a LOWER bound on the price of a character, because the pass never finished the
+slice it was handed. It is filed from the pass body's failure handler (`except (Exception,
+asyncio.CancelledError)`, shielded so a cancelled pass can still write) rather than only where the
+ceiling raises — a failure that leaves no sample is a price that never corrects, and the next tick
+recomputes the same grant and dies identically — but only once that pass's own route has ANSWERED a
+provider completion. The turn count travels on the route (`llm.Route.turns_answered`, raised by
+`run_scope` after each `model_end`), and the pass body compares it against what it found on entry, so
+the bound is this pass's and never an earlier pass's. A pass that died in `_pass_scopes` or lost its
+credential at the first request spent no turn and files nothing: its milliseconds over the whole grant
+are an order of magnitude cheaper than reality, and while a cheap row cannot lower the window's
+maximum today, it pushes a dearer sample out of it tomorrow, which is exactly how a price falls under
+its own route and the next grant walks into the 8,192-character ceiling. `test_scoped_curation.py`
+pins the three shapes: `test_a_credential_refused_before_the_first_answer_files_no_bound`,
+`test_a_pass_that_died_before_its_first_turn_files_no_bound_even_after_one_that_did` (the run's ledger
+is cumulative, so a second pass inherits nothing), and
+`test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_grant`. The meter line a committed pass prints now carries `seconds_per_character=` (what
 the pass measured), `priced_seconds_per_character=` (what it was charged) and `price_source=`
 (`seed` or `measured`): two independent numbers, so a lane can be read from the log without a query.
 

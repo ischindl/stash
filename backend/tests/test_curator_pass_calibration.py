@@ -171,11 +171,15 @@ def test_the_fill_floor_is_the_envelope_of_an_empty_event():
 @pytest.mark.asyncio
 async def test_a_cut_pass_records_a_bound_that_shrinks_the_next_grant(pool):
     """A pass the wall cut committed nothing, so its only durable teaching is a lower
-    bound: `wall / grant` over a pass that died is never cheaper than the truth.
+    bound: `wall / grant` over a slice it never finished, filed by a pass whose route had
+    already answered turns.
 
-    The bound's whole purpose is that the next run is granted *less*. A sample that
-    could not lower a grant is how the founder lane died at the same wall every pass for
-    five days, because nothing it learned was ever written down.
+    This bound happens to come out dearer than the seed the run was granted at - 570 over
+    4 500 is 0,12667 against a 0,12 seed - and a filed row can only ever raise the
+    window's maximum or leave it alone, never lower it. That is why its purpose is that
+    the next run is granted *less*: a sample that could not lower a grant is how the
+    founder lane died at the same wall every pass for five days, because nothing it
+    learned was ever written down.
     """
     key = "local:internal"
     rate = curator_calibration.seed_for(key)
