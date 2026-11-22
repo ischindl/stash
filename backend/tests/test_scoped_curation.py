@@ -3190,7 +3190,9 @@ async def test_a_pass_that_died_before_its_first_turn_files_no_bound_even_after_
             agent, "second-pass-dies", curation_service.position_of(agent)
         )
 
-    assert pass_scopes_calls == 2, "the run never reached a second pass, so its ledger went untested"
+    assert pass_scopes_calls == 2, (
+        "the run never reached a second pass, so its ledger went untested"
+    )
     assert routes_used and routes_used[0].turns_answered > 0, (
         "the committed pass answered no provider turn, so this witness proves nothing"
     )
@@ -3214,6 +3216,12 @@ async def test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_gra
     maximum of its window, so that bound can raise the price when the pass really was
     slow, can leave it unchanged, and can never inflate a grant. The row must carry the
     GRANT it was handed over the wall it spent, and the failure must still propagate.
+
+    Which request gets answered is decided from the request's own index, taken before the
+    fake sleeps, never from a shared count read after it: this lane runs three scopes at
+    once, and a count read after the sleep is already three by the time the first answerer
+    looks at it, so an earlier draft of this witness refused every request and proved
+    nothing about a pass that had spent a turn.
     """
     from anthropic.types import ToolUseBlock
 
@@ -3223,11 +3231,12 @@ async def test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_gra
     requests: list[int] = []
 
     async def answer_once_then_go_away(**kwargs):
-        requests.append(len(requests) + 1)
+        request = len(requests)
+        requests.append(request)
         # `observe` refuses a zero-second row, and a fake that returned instantly would
         # measure a run that spent no wall at all.
         await asyncio.sleep(0.05)
-        if len(requests) == 1:
+        if request == 0:
             return SimpleNamespace(
                 stop_reason="tool_use",
                 content=[
@@ -3246,6 +3255,14 @@ async def test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_gra
         "_get_client",
         lambda: SimpleNamespace(messages=SimpleNamespace(create=answer_once_then_go_away)),
     )
+    routes_used: list[curation.llm.Route] = []
+    real_run_scope = curation.run_scope
+
+    async def spy(scope, instructions, route):
+        routes_used.append(route)
+        return await real_run_scope(scope, instructions, route)
+
+    monkeypatch.setattr(curation, "run_scope", spy)
     agent = await _from_never(
         pool, await agent_service.get_or_create_curator(dataset.owner, wiki="external")
     )
@@ -3260,9 +3277,12 @@ async def test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_gra
     assert any("provider went away" in str(exc) for exc in leaves) or "provider went away" in str(
         failure.value
     )
+    assert routes_used and routes_used[0].turns_answered > 0, (
+        "no provider turn was answered, so this pass is not the cut-after-turns shape"
+    )
     rows = await pool.fetch(
         "SELECT characters, seconds FROM curator_pass_samples WHERE calibration_key = $1", key
     )
-    assert len(rows) == 1, "one failed pass files one bound, no matter how many scopes died"
+    assert len(rows) == 1, "a pass that spent turns and died files exactly one bound"
     assert rows[0]["characters"] == 2048, "the grant it was handed, not what it managed to read"
     assert 0 < rows[0]["seconds"] < 60, "the row is the pass's own wall, in real seconds"

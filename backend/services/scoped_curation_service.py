@@ -1118,6 +1118,9 @@ async def run(
             )
         pass_number += 1
         pass_wall_started = time.monotonic()
+        # The run's route counts every answer it has returned so far, so a pass asks what
+        # it found on entry and files only on what this pass itself added.
+        turns_before_pass = route.turns_answered
         batch = await scoped_curation_inputs.load_batch(
             owner,
             since,
@@ -1149,16 +1152,20 @@ async def run(
 
             moved = await _checkpoint_pass(agent, batch, fence, cursor, scopes[-1], drain)
         except (Exception, asyncio.CancelledError):
-            # A pass that read its slice, spent turns on it, and committed nothing still
-            # knows what it was handed: this wall time over the granted slice is a lower
-            # bound on the cost of a character, never an optimistic one. Recording it is
-            # the whole point -- a failure that leaves no sample is a price that never
-            # corrects, and the next tick recomputes the same grant and dies identically.
-            # Without the bound below, a cancelled pass would never reach this write at
-            # all: the await is the next cancellation point, and the pass dies there.
-            await asyncio.shield(
-                curator_calibration.observe(key, budget, time.monotonic() - pass_wall_started)
-            )
+            # A pass files its wall-over-grant only once its route has answered a turn of
+            # this pass's batch. What it files is a LOWER bound on the cost of a
+            # character - the pass never finished the slice it was granted - and
+            # `price` answers the maximum of the window, so the bound can raise a price
+            # when the pass genuinely was slow and can never inflate a grant. A failure
+            # before the first answer is not a measurement: its milliseconds over the
+            # whole grant are an order of magnitude cheaper than reality, and a cheap row
+            # displaces a dearer sample from the window, which is the defect. Such a pass
+            # re-raises and files nothing. The shield is what lets a pass cancelled
+            # mid-turn reach the write at all: the await is the next cancellation point.
+            if route.turns_answered > turns_before_pass:
+                await asyncio.shield(
+                    curator_calibration.observe(key, budget, time.monotonic() - pass_wall_started)
+                )
             raise
         if moved:
             pass_seconds = time.monotonic() - pass_wall_started
