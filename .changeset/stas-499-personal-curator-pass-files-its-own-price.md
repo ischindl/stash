@@ -14,10 +14,12 @@ Both shapes of a personal pass now teach, in `backend/tasks/agent_schedules.py`:
 * a pass the wall cut committed nothing and files the GRANT over the wall it spent.
   Because such a pass read AT MOST its grant in those seconds, that ratio is a LOWER
   bound on what a character cost — and since `price()` answers the maximum of its window,
-  a bound can be ignored outright: it can never raise a price, so it can never shrink a
-  grant either. Its work is narrower and real — it stops a night that ran 778 s from
-  teaching that the run cost nothing, and it is the row that prices the lane while it is
-  the only row.
+  the bound is not inert: dearer than every row already filed, it becomes that maximum and
+  shrinks the next grant, while cheaper than them it changes nothing the day it lands and
+  only displaces a dearer sample from the 12-row window later — the one direction that can
+  hand a lane a larger grant than its route can pay. Its work here is the honest half: it
+  stops a night that ran 778 s from teaching that the run cost nothing, and it is the row
+  that prices the lane while it is the only row.
 
 The two dispatch paths are separate functions (`_run_curator_locked`, manual and
 catch-up; `_run_scheduled_locked`, the beat's nightly tick) and both are wired. The

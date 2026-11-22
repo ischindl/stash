@@ -640,9 +640,11 @@ async def test_a_personal_pass_the_wall_cuts_teaches_a_lower_bound_on_the_grant(
     would teach the price from the lane's rarest pass and hand the next tick the same
     grant that just died. The row carries the GRANT (2 700) over the wall spent, and such
     a pass read at most its grant in those seconds, so that ratio is a LOWER bound on what
-    a character cost: `price` answers the maximum of its window, so a bound can be ignored
-    outright and can never raise a price. What it does is stop a cut night from teaching
-    that the run cost nothing.
+    a character cost. It is not a row `price` can shrug off: `price` answers the maximum of
+    its window, so a bound dearer than the rows already filed sets that maximum and shrinks
+    the next grant, while one cheaper than them only displaces a dearer sample later - the
+    direction that inflates a grant, and the reason a turn a human stopped files nothing.
+    What this row keeps is the honest half: a cut night stops teaching that it cost nothing.
     """
     from backend.services import sprite_agent_service
 
