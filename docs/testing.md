@@ -424,25 +424,34 @@ its own route and the next grant walks into the 8,192-character ceiling. `test_s
 pins the three shapes: `test_a_credential_refused_before_the_first_answer_files_no_bound`,
 `test_a_pass_that_died_before_its_first_turn_files_no_bound_even_after_one_that_did` (the run's ledger
 is cumulative, so a second pass inherits nothing), and
-`test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_grant`. The meter line a committed pass prints now carries `seconds_per_character=` (what
+`test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_grant`. The personal lane's cut row
+carries a different numerator and must be read as a different quantity: it files the granted slice over
+the seconds its own reading phase spent, recovered from the events that phase wrote, because two model
+turns share that lane's one wall and only one of them is what the grant buys (STAS-500). The meter line
+a committed pass prints now carries `seconds_per_character=` (what
 the pass measured), `priced_seconds_per_character=` (what it was charged) and `price_source=`
 (`seed` or `measured`): two independent numbers, so a lane can be read from the log without a query.
 
 Both of those moments now exist on the PERSONAL lane too (`_sample_personal_pass`,
 `backend/tasks/agent_schedules.py`), which had no sample at all until STAS-499 and therefore priced
 every founder grant off `SEED_SECONDS_PER_CHARACTER`. Read its rows by their own unit, because it is
-not the scoped lane's: one personal turn is two model phases inside one wall, so a row carries
-`(digest + writer) seconds over digest characters`, while `personal_budget_of` subtracts
+not the scoped lane's: one personal turn is two model phases inside one wall, so a COMMITTED row
+carries `(digest + writer) seconds over digest characters`, while `personal_budget_of` subtracts
 `PERSONAL_WRITE_RESERVE_SECONDS` (270) from the wall BEFORE dividing by that same rate — the writer's
-share is charged twice, and the row is systematically dearer per character than a digest-only
+share is charged twice, and that row is systematically dearer per character than a digest-only
 measurement (the founder pass's 778,2 s over 1 735 characters is 0,4485 s/char, 3,7 times its 0,12
 seed, and the next grant there is `int(570 / 0,4485)` = 1 270 characters, not 4 750). The key is
 `key_from_configuration(agent)`, which is the scoped lane's `route_class:curator_wiki` as well: one
-bucket, so `price`'s max means a personal row prices the scoped lane's passes too, in the direction of
-the smaller grant on both. And the cut's sample is a LOWER bound, not a measurement — a run the wall
-cut read at most its grant in the seconds it spent, so `seconds / grant` cannot be dearer than the
-truth, and since `price` answers the maximum of its window a bound may simply be ignored: it can never
-raise a price. Its job is to stop a night that ran 778 s teaching that the run cost nothing. The row
+bucket, so `price`'s max means a personal row prices the scoped lane's passes too, both lanes moving
+together. And the cut's sample is a price of the READ, not a lower bound: STAS-500 gave it the
+reading phase's own seconds (recovered from the events that phase wrote, the run's close excluded by
+name) over the granted slice, so it CAN raise a later grant — as far as `MAX_PASS_INPUT_CHARS`
+(8 192), which is where the clamp stops it — and it cannot shorten the writer that filled the wall. A
+cut run whose reading session wrote no events files nothing and says so once. None of that makes a row
+ignorable: `price` answers the maximum of its window and seeds only while the window is empty, so any
+filed rate — a bound included — IS the price whenever it is the dearest row in that window, and there
+it can sit above the seed and shrink a later grant; only a dearer measured row already in the window
+outprices it. The row
 this card refuses is the dear-by-absence one: `RunCeilingExceeded` now carries `by_user`, so a turn a
 human stopped files NOTHING on either personal body — five stopped seconds over a 2 700-character
 grant would otherwise have taught 0,0011 s/char, and as the max of a window that single row would hand
