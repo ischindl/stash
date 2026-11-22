@@ -359,16 +359,11 @@ async def _sample_personal_pass(agent, window, wall: float, *, on_grant: bool = 
     * a pass the wall cut committed nothing and knows only what it was handed, so it
       files the GRANT over the wall it spent. Such a pass read AT MOST its grant in
       those seconds, so `seconds / grant` is a LOWER bound on what a character cost,
-      never an upper one. It is no inert row: `price` answers the most expensive sample
-      in its window, so a bound dearer than every row already filed BECOMES that maximum
-      and shrinks the next grant — the founder's own cut night is that shape, 778 s over
-      the 4 750-character grant it was handed at the 0,12 seed files 0,16 — while a bound
-      cheaper than them changes nothing the day it lands and only displaces a dearer row
-      from the 12-row window later on, the one direction that can hand a lane a larger
-      grant than its route can pay. A turn a human stopped files nothing at all on either
-      personal body, and this row's job is the honest half: it keeps a night that ran
-      778 s from teaching that the run cost nothing, and it is the row that prices the
-      lane while it is the only row.
+      never an upper one. Since `price` takes the most expensive sample in its window,
+      a bound can be ignored outright: it cannot raise a price and so cannot shrink a
+      grant. Its work is narrower than that — it keeps a night that ran 778 s from
+      teaching that the run cost nothing, and it is the row that prices the lane while
+      it is the only row.
 
     A personal pass's seconds are the whole turn — digest read AND wiki writer — because
     the writer is what the read exists to feed, and one wall wraps both. The unit the row
