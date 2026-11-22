@@ -3061,3 +3061,208 @@ async def test_siblings_sharing_one_instant_ride_one_batch(dataset, pool):
     assert [doc["id"] for doc in resumed.documents] == list(set(written) - carried), (
         "the resumed batch re-read a sibling the first one already carried"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_credential_refused_before_the_first_answer_files_no_bound(
+    dataset, pool, monkeypatch, sprite_exec
+):
+    """A pass that died before its route answered a turn is not a measurement.
+
+    `wall / grant` only bounds the cost of a character once the pass actually spent
+    turns on its granted slice. The credential refused here never reached a provider,
+    so this pass would file its milliseconds over the full grant: a seconds-per-character
+    number an order of magnitude cheaper than reality. That matters because
+    `curator_calibration.price` answers the MAXIMUM of its last twelve rows - one cheap
+    row is harmless, but cheap rows evict the one real measurement, the price falls, the
+    next grant grows, and the lane walks into the 8,192-character grant ceiling.
+    """
+    from backend.services import agent_service, sprite_agent_service
+
+    async def refused(scope, instructions, route):
+        # The shape of a credential rejected at the first request: this fake never calls
+        # `route.complete`, so no turn of this run was ever answered.
+        raise PermissionError("ANTHROPIC_API_KEY is not set")
+
+    monkeypatch.setattr(curation, "run_scope", refused)
+    agent = await _from_never(
+        pool, await agent_service.get_or_create_curator(dataset.owner, wiki="external")
+    )
+    key = curation.curator_calibration.key_for(hosted_route(), agent)
+    before = await pool.fetchval(
+        "SELECT count(*) FROM curator_pass_samples WHERE calibration_key = $1", key
+    )
+
+    with pytest.raises(ExceptionGroup) as failure:
+        await sprite_agent_service.run_scheduled(
+            agent, "refused-credential", curation_service.position_of(agent)
+        )
+
+    assert any(isinstance(exc, PermissionError) for exc in failure.value.exceptions)
+    assert (
+        await pool.fetchval(
+            "SELECT count(*) FROM curator_pass_samples WHERE calibration_key = $1", key
+        )
+        == before
+    ), "a pass that answered no turn taught the price nothing, and the failure still stands"
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_died_before_its_first_turn_files_no_bound_even_after_one_that_did(
+    dataset, pool, monkeypatch, sprite_exec
+):
+    """The second pass inherits nothing from the first: only its own turns may file.
+
+    The run's route is one object for the whole run, so its turn count is cumulative.
+    A pass that dies in `_pass_scopes` - pure database work, no provider call - after an
+    earlier pass already answered turns would file a millisecond-over-the-grant bound
+    attributed to turns it never spent, unless the pass body compares the ledger against
+    what it found on entry. Three facts prove the pass below is that pass: the run really
+    reached a second pass, the route's own count was already non-zero when it died, and
+    the row count did not move across its death.
+    """
+    from anthropic.types import TextBlock
+
+    from backend.services import agent_service, sprite_agent_service
+
+    _reserve_nothing_for_the_commit(monkeypatch)
+    # A 10,000-character file against a 2,048-character grant is several slices wide, so
+    # the first pass commits with its feed undrained and the loop starts a second one.
+    await pool.execute(
+        "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "X" * 10000
+    )
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    # The loop seeds its pre-pass check with the priced rate; kept far below what one of
+    # these passes costs, so the declined pass is never the seed.
+    monkeypatch.setattr(curation.curator_calibration, "price", _priced(0.015625 / 1024))
+    from backend.tasks.session_titles import generate_session_title
+
+    monkeypatch.setattr(generate_session_title, "delay", lambda *a, **k: None)
+
+    async def answer_in_one_turn(**kwargs):
+        return SimpleNamespace(
+            stop_reason="end_turn", content=[TextBlock(type="text", text="Slice read.")]
+        )
+
+    monkeypatch.setattr(
+        curation.llm,
+        "_get_client",
+        lambda: SimpleNamespace(messages=SimpleNamespace(create=answer_in_one_turn)),
+    )
+    agent = await agent_service.get_or_create_curator(dataset.owner, wiki="external")
+    await pool.execute(
+        "UPDATE agents SET curated_through=NULL, turn_timeout_seconds=$2 WHERE id=$1",
+        UUID(agent["id"]),
+        5,
+    )
+    agent = await _from_never(pool, agent)
+    key = curation.curator_calibration.key_for(hosted_route(), agent)
+
+    routes_used: list[curation.llm.Route] = []
+    real_run_scope = curation.run_scope
+
+    async def spy(scope, instructions, route):
+        routes_used.append(route)
+        return await real_run_scope(scope, instructions, route)
+
+    monkeypatch.setattr(curation, "run_scope", spy)
+
+    pass_scopes_calls = 0
+    rows_when_dying: list[int] = []
+    real_pass_scopes = curation._pass_scopes
+
+    async def die_on_the_second_pass(agent, workspace, session, batch):
+        nonlocal pass_scopes_calls
+        pass_scopes_calls += 1
+        if pass_scopes_calls == 1:
+            return await real_pass_scopes(agent, workspace, session, batch)
+        rows_when_dying.append(
+            await pool.fetchval(
+                "SELECT count(*) FROM curator_pass_samples WHERE calibration_key = $1", key
+            )
+        )
+        raise RuntimeError("the curator's scope query died")
+
+    monkeypatch.setattr(curation, "_pass_scopes", die_on_the_second_pass)
+
+    with pytest.raises(RuntimeError, match="scope query died"):
+        await sprite_agent_service.run_scheduled(
+            agent, "second-pass-dies", curation_service.position_of(agent)
+        )
+
+    assert pass_scopes_calls == 2, "the run never reached a second pass, so its ledger went untested"
+    assert routes_used and routes_used[0].turns_answered > 0, (
+        "the committed pass answered no provider turn, so this witness proves nothing"
+    )
+    assert rows_when_dying == [1], "the committed pass taught once, and it is the only row"
+    assert (
+        await pool.fetchval(
+            "SELECT count(*) FROM curator_pass_samples WHERE calibration_key = $1", key
+        )
+        == rows_when_dying[0]
+    ), "a pass that died in its scope query filed a bound over turns its run spent earlier"
+
+
+@pytest.mark.asyncio
+async def test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_grant(
+    dataset, pool, monkeypatch, sprite_exec
+):
+    """The bound this card must preserve: turns spent, no commit, one row.
+
+    A pass whose turns were consumed and which was then cut did not finish its slice, so
+    `wall / grant` is a LOWER bound on the cost of a character - and `price` answers the
+    maximum of its window, so that bound can raise the price when the pass really was
+    slow, can leave it unchanged, and can never inflate a grant. The row must carry the
+    GRANT it was handed over the wall it spent, and the failure must still propagate.
+    """
+    from anthropic.types import ToolUseBlock
+
+    from backend.services import agent_service, sprite_agent_service
+
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    requests: list[int] = []
+
+    async def answer_once_then_go_away(**kwargs):
+        requests.append(len(requests) + 1)
+        # `observe` refuses a zero-second row, and a fake that returned instantly would
+        # measure a run that spent no wall at all.
+        await asyncio.sleep(0.05)
+        if len(requests) == 1:
+            return SimpleNamespace(
+                stop_reason="tool_use",
+                content=[
+                    ToolUseBlock(
+                        type="tool_use",
+                        id="read",
+                        name="read_document",
+                        input={"document_id": "session:public-job"},
+                    )
+                ],
+            )
+        raise RuntimeError("the provider went away mid-pass")
+
+    monkeypatch.setattr(
+        curation.llm,
+        "_get_client",
+        lambda: SimpleNamespace(messages=SimpleNamespace(create=answer_once_then_go_away)),
+    )
+    agent = await _from_never(
+        pool, await agent_service.get_or_create_curator(dataset.owner, wiki="external")
+    )
+    key = curation.curator_calibration.key_for(hosted_route(), agent)
+
+    with pytest.raises((ExceptionGroup, RuntimeError)) as failure:
+        await sprite_agent_service.run_scheduled(
+            agent, "cut-after-turns", curation_service.position_of(agent)
+        )
+
+    leaves = failure.value.exceptions if isinstance(failure.value, ExceptionGroup) else ()
+    assert any("provider went away" in str(exc) for exc in leaves) or "provider went away" in str(
+        failure.value
+    )
+    rows = await pool.fetch(
+        "SELECT characters, seconds FROM curator_pass_samples WHERE calibration_key = $1", key
+    )
+    assert len(rows) == 1, "one failed pass files one bound, no matter how many scopes died"
+    assert rows[0]["characters"] == 2048, "the grant it was handed, not what it managed to read"
+    assert 0 < rows[0]["seconds"] < 60, "the row is the pass's own wall, in real seconds"
