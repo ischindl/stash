@@ -148,10 +148,16 @@ class Route(Protocol):
     of the box too: :mod:`curator_calibration` keys its samples by family rather
     than by model id, so a new model id on a known family cannot become an
     unpriced key that hard-fails a running lane.
+
+    ``turns_answered`` counts the completions this route actually returned, so a
+    caller that sized a grant against a price can ask its own route whether this
+    run ever spent one — the fact that separates a pass which failed while
+    working from one that failed before it reached the provider.
     """
 
     costs_platform_tokens: bool
     route_class: str
+    turns_answered: int
 
     async def complete(
         self,
@@ -180,6 +186,9 @@ class _AnthropicRoute:
     # keys its samples by this, so a new model id on an existing family cannot make an
     # unpriced key.
     route_class = "anthropic"
+    # Raised by the caller that received a completion; an answer that never came back
+    # cost no turn, which is why the route does not count its own attempts.
+    turns_answered: int = 0
 
     async def complete(
         self,
@@ -239,6 +248,7 @@ class _LocalRoute:
 
     costs_platform_tokens = False
     route_class = "local"
+    turns_answered: int = 0
 
     def __init__(self, base_url: str, model: str, api_key: str | None) -> None:
         self.base_url = base_url

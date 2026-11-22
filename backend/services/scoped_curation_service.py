@@ -813,6 +813,10 @@ async def run_scope(scope: CurationScope, instructions: str | None, route: llm.R
             time.monotonic() - started,
             answer.stop_reason,
         )
+        # The turn is spent once the answer is in hand, before anything here may
+        # refuse it: a completion the provider answered is what the run paid for,
+        # even when a revoked permission rejects what the scope does with it.
+        route.turns_answered += 1
         if answer.stop_reason == "end_turn":
             async with get_pool().acquire() as conn:
                 await scope.check(conn)
