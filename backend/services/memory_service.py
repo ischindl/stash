@@ -150,7 +150,9 @@ async def _rewind_curated_through(owner_user_id: UUID, event_ids: list[UUID]) ->
     the tie-break cannot answer it: ids come from `gen_random_uuid()`, which has
     no insertion order, so a re-pushed row is the smallest id about half the time
     and would be called fresh on an event the curator has already read. Measured
-    on 2000 first-copy/re-push pairs: 49.3% misjudged. The discriminator is
+    on 2000 first-copy/re-push pairs: 976 of 2000 = 48.8% misjudged - one draw,
+    carried by the `text` row at `2026-11-12T03:39:50.351Z` in
+    `.fusion/tasks/STAS-376/agent-log.jsonl`. The discriminator is
     therefore every row the batch itself just inserted, excluded from the
     anti-join, so what remains proves prior presence.
 

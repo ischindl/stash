@@ -45,7 +45,9 @@ grep -E '"(typer|click)==' pyproject.toml
 Repair a drift by re-installing this tree with `uv pip install --python .venv/bin/python -e .`, never by
 editing the pin. Never install into a checkout you are not changing, and never borrow another
 checkout's `.venv` to judge a worktree: a `.venv` may legitimately hold runtime deps only, with no
-`pytest` in it - that is a missing tool, not a licence to test the wrong tree.
+`pytest` in it - that is a missing tool, not a licence to test the wrong tree. That rule says whose tree
+a verdict names; for the wall a whole-suite run has to be given before it names any verdict at all, see
+`### The whole suite outlives a default tool call`.
 
 ---
 
@@ -58,20 +60,120 @@ checkout's `.venv` to judge a worktree: a `.venv` may legitimately hold runtime 
 ### Running tests
 
 ```bash
-# Ensure the test database exists (standalone pgvector container on 5432)
+# Ensure the test database exists (standalone pgvector container on 5432).
+# Name a database of your own: every other worktree on this machine truncates the shared one.
 docker start stash-pg 2>/dev/null || docker run -d --name stash-pg -p 5432:5432 \
   -e POSTGRES_USER=stash -e POSTGRES_PASSWORD=stash -e POSTGRES_DB=stash \
   pgvector/pgvector:pg16
-psql postgresql://stash:stash@localhost:5432/postgres -c "CREATE DATABASE stash_test"
+psql postgresql://stash:stash@localhost:5432/postgres -c "CREATE DATABASE stasNNN_test"
 
-# Run migrations and tests
-DATABASE_URL=postgresql://stash:stash@localhost:5432/stash_test \
+# Migrations are their own step: run this once against that database, before any test run,
+# and never as part of the test invocation.
+DATABASE_URL=postgresql://stash:stash@localhost:5432/stasNNN_test \
   python -m alembic upgrade head
-
-DATABASE_URL=postgresql://stash:stash@localhost:5432/stash_test \
-TEST_DATABASE_URL=postgresql://stash:stash@localhost:5432/stash_test \
-  python -m pytest backend/tests/ -v
 ```
+
+Testing itself has no command here on purpose: a `backend/tests` run is longer than the tool call that
+would wait for it, and a call that waits hands back no counts. Use the body under
+[The whole suite outlives a default tool call](#the-whole-suite-outlives-a-default-tool-call) - it is the
+only form of that run this document permits, and it names the budget the run needs.
+
+### The whole suite outlives a default tool call
+
+A whole-suite run of `backend/tests` is the longest thing a card runs, and it is longer than anything a
+tool call here will hand back. Measured on 2026-11-22 in the lane's own interpreter (`.venv/bin/python`,
+Python 3.13.13, `sys.prefix` and `sys.executable` both resolving under the lane) at lane base `fd3ba3fc5`
+of `refs/heads/main`, against a database of its own (`stas505_test`, `vector` 0.8.6): **1593 s of wall**,
+taken from the run's own two readings (`wall_start_epoch=1795370790`, `wall_end_epoch=1795372383`), with
+pytest's own summary beside it - `2412 passed, 25 warnings in 1586.17s (0:26:26)`,
+`Required test coverage of 78% reached. Total coverage: 87.74%`, `pytest_exit=0`, no skips, no failures.
+
+Two things below that number are measured, and neither one is the size of the suite:
+
+- A `bash` call that waits for the whole suite comes back holding nothing. Two consecutive whole-suite
+  calls on card 492 were cut at 600174 ms and 600225 ms on 2026-11-22, each measured from the `tool` row
+  that issued it to the `tool_result` row that closed it (`.fusion/tasks/STAS-492/agent-log.jsonl`:
+  `11:31:54.505Z` to `11:41:54.679Z`, and `12:05:51.876Z` to `12:15:52.101Z`): 20 minutes of wall for no
+  verdict.
+  No `bash` default timeout is named here because none is visible from this repository: the line that does
+  the cutting sits in the layer that runs the call. The observable is the one to act on - a call that
+  waits on this suite hands back no counts.
+- Saying you are willing to wait longer does not rescue the wait. Card 505 carries 5 `bash` calls on
+  2026-11-22 whose row is never answered by a `tool_result` or a `tool_error` row and is followed instead
+  by a `status` row that begins a fresh executor run (`.fusion/tasks/STAS-505/agent-log.jsonl`:
+  `15:34:43.707Z`, `15:49:18.004Z`, `16:48:09.688Z`, `17:18:49.977Z`, `17:33:48.021Z`). Exactly one of the
+  5 is announced by a `text` row naming what was asked: `2026-11-22T17:33:48.003Z` announces `sleep 700`
+  with the call's `timeout` raised past the probe's own length, and the call sits one row later at
+  `17:33:48.021Z`. None of the 5 wrote a verdict row: the `17:18:49.977Z` call is followed only by a
+  `status` row 654.819 s later and the `17:33:48.021Z` call by one 714.336 s later. Calls that name no
+  command in any row cannot be charged to the suite, so 5 counts unanswered `bash` calls and is no census
+  of whole-suite attempts. The suite itself survives - the pytest child outlives its cut call and keeps
+  writing - but the call's verdict does not, and the verdict is the only thing an acceptance criterion can
+  read.
+
+The whole suite is therefore not a call. Give it the body below, launch it detached so the death of
+whatever started it cannot take its output along, and read the file back with short calls - a short call
+is activity and survives the rotation, a long wait in silence is not:
+
+```bash
+cd "$(git rev-parse --show-toplevel)"
+echo "wall_start_epoch=$(date -u +%s)"
+TEST_DATABASE_URL=postgresql://stash:stash@localhost:5432/stasNNN_test \
+  .venv/bin/python -m pytest backend/tests -q; echo "pytest_exit=$?"
+echo "wall_end_epoch=$(date -u +%s)"
+```
+
+```bash
+mkdir -p .venv/tmp
+setsid nohup bash -c '<the body above, quoted>' > .venv/tmp/stas<id>-run.log 2>&1 &
+```
+
+`.venv/` is git-ignored, so the log cannot dirty the landing, and it still dies with the lane: delete it
+before you land and move the summary lines out first, into the task log or an artifact. Evidence kept only
+inside a worktree was lost that way on 2026-11-22, when a re-queue deleted the lane holding the only copy
+of a whole-suite log.
+
+Budget **3600 s** for the run. That is the only timeout value this document asks anyone to set, and it is
+at least double the measured wall rounded up to the next 600 s, because sibling lanes on one box share the
+CPU. The body above was run twice in one lane and the two walls agree: 1593 s at lane base `fd3ba3fc5`, and
+1547 s at `403370b03` - `2468 passed, 25 warnings in 1535.94s (0:25:35)`, coverage 85.87%, `pytest_exit=0` -
+while this box's load average moved between 7.5 and 15.3. `TEST_DATABASE_URL` alone is enough:
+`backend/tests/conftest.py` derives `DATABASE_URL` from it before it imports the app, so a value left in the
+shell by an earlier command is overwritten, never merged. Name
+a database of your own (`stas<id>_test`), never the shared `stash_test` that every other worktree on this
+machine `TRUNCATE`s - two writers on one database produce failures that belong to neither. Do not pipe the
+run through `tail` or `head`: `pytest.ini`'s `addopts` carries `--cov=backend --cov-report=term-missing
+--cov-fail-under=78`, and a pipe reports the pager's exit code instead of the suite's. The shard flags in
+`.github/workflows/test.yml` belong to CI's job and not to this gate: a card that reads a verdict runs the
+suite whole or says which part it ran.
+
+**The named dead path: `python -m pytest backend/tests` typed into a `bash` call and waited on.** It comes
+back with no `passed`/`skipped` line and therefore satisfies no acceptance criterion - a cut run is not a
+result, and repeating it is not progress. `fn_run_verification` is the other sanctioned form, and it is for
+a command that fits inside one call: a package, a file, a `-k` slice. The slowest `fn_run_verification` row
+this project's `.fusion/tasks/STAS-*/agent-log.jsonl` ever returned is 1 677 894 ms on an `executor` row,
+carrying no card id or timestamp because the log reader a lane is given returns row types and timestamps
+but no duration; a suite of this length therefore sits at the edge of what that surface has handed back.
+One whole-suite attempt
+through it is on the record unanswered: card 492 announced `Now the full suite (AC (h) requires it)` at
+`2026-11-22T12:24:43.173Z` in `.fusion/tasks/STAS-492/agent-log.jsonl` and issued the call one row later
+at `12:24:43.653Z`, and neither a `tool_result` row nor a `tool_error` row ever answered it - the next row
+is a `status` row at `13:25:57.909Z`, when a fresh run began. That is one attempt the record announces as
+a whole suite, not a count of every call on that surface that went unanswered: card 505 carries 2 more
+unanswered `fn_run_verification` rows (`2026-11-22T16:13:27.847Z` and `2026-11-22T18:38:23.316Z`) and the
+log names no command for either. The `sleep 700` probe above is not that evidence: it was a `bash` call,
+and the command it issued lives in the `text` row one line before it, at `2026-11-22T17:33:48.003Z`.
+A whole-suite run therefore goes through the detached form above,
+not through a call. Skipped tests are named, never folded into a pass claim, and a coverage-floor failure is
+reported as itself beside the counts, not merged into them.
+
+Why these citations name rows and not numbers alone: a `tool` row in `.fusion/tasks/*/agent-log.jsonl`
+carries the tool name in `text` and never the command or its arguments, so a lone timestamp on a call row
+says nothing once the run that made it is gone. A duration is not an address either - the same 600174 ms
+and 600225 ms also sit on `bash` row pairs of card 448 on 2026-11-15 and of card 438 on 2026-11-14, the
+latter written by that card's `merger`. Cite the `text` row that announced the command, or the `tool` row
+and the `tool_result` row whose gap is the duration, each named by card id and timestamp; a figure no row
+carries is not citable, and this document cites none.
 
 ### Test suites
 
@@ -87,6 +189,7 @@ TEST_DATABASE_URL=postgresql://stash:stash@localhost:5432/stash_test \
 | `test_curator_readout_position.py` | Which position a *readout* answers from, and that exactly one function gets to answer it: both pairs are seeded on one row months apart, so the drain half and the watermark half each reddens this file on its own — the open drain's instant is what a readout names and what its backlog counts from; with no drain pair the figures equal `curator_event_backlog` taken at the watermark exactly; a drain whose event half stayed NULL reports the whole instant it stands in rather than crediting the rest of that tie as read; the figure strictly falls across two committed passes while `curated_through` is byte-identical and the drain pair is the only thing that moved; a spy on the predicate fails if any readout call path grows its own position choice; and the shape test holds `curator_event_backlog` to its three keys while `curator_readout` adds exactly `read_from` and `draining`, so a key that leaks into the wrong helper reddens a named test instead of a route's whole-dict assertion |
 | `test_curator_feed_scoping.py` | Which events each wiki may read — the internal wiki everything, the external wiki only sessions of end users who share — and the gate agreeing with that feed |
 | `test_drain_fan_out.py` | One drain, many positions: the per-part slots inside the existing `drain_cursor` jsonb (no column, no migration) and the derived `drain_through` they compute; `advance_drain` fencing per slot and refusing a stale write by part id; a plan cut by a pure function that refuses to open a third window past twice the endpoint bound; adjacent parts reading disjoint row sets with the seam row owned by the earlier part; two part locks of one curator held at once, and a dead part's slot reclaimable only after its claim ages out; a part run spending one digest turn, committing its own slot, writing its own server-named report page, and printing neither `turn started` nor `turn finished`; the endpoint gauge admitting every room it has and refusing the rest with `guard=endpoint_pressure` while spending nothing; and the compose pass folding only the contiguous `done` prefix in ascending part id, pruning those slots and recomputing the derived instant in one transaction, retiring only when nothing is pending at the newest composed edge |
+| `test_curator_drain_order.py` | The scoped lane's DESCENDING drain — the backlog is read newest window first so a fresh upload is not queued behind years: the kind word is one legal word and a mixed or kind-stripped cursor raises naming the agent; ten descent cells tile a span with no gap and no overlap and land on the floor by arithmetic rather than by a clamp; part ids sort as instants across a DST boundary and a year boundary; a head cell is cut once per seam with its edge captured once, and `max_open` bounds the descent cells and never the head cell; the derived column is `max(published, the surviving slots' through)` — `test_the_seeded_published_edge_is_the_watermark_and_never_the_seam` pins the seed at the live watermark, `test_publishing_and_pruning_the_head_cell_leaves_the_column_where_it_stood` and `test_an_n_cell_descent_leaves_the_column_non_decreasing_across_every_commit` pin the ten commits and nine prunes that may not go backwards, and the column stays non-NULL across the prune of the last slot; one run reads the head cell first and then tiles down to its floor, never works two head cells, resumes a slot it stopped inside, and a head window wider than its budget defers its remainder to the next dispatch while that run descends; a descent's read set is exactly the eligible rows above its floor with no row read twice, and two dispatches of one descent never re-read a window; retirement refuses while the frontier still names un-read ground, extends the floor when the live watermark fell under it, and otherwise hands the published edge to the watermark so a re-delivered lane reads forward and not down — while a hand-off proposed behind the watermark leaves the stored value kept, which is the assertion that can see `advance_watermark`'s clamp; retirement is judged on the ground no cell covers rather than the ground the plan read — `test_a_descent_that_published_real_rows_across_its_whole_band_still_retires` drives a whole five-cell descent over real rows to a hand-off whose stored `curated_through` equals the published edge while the whole-span probe still answers true behind it, because reading a row never makes it ineligible; `has_pending` asks only what the lane still owes (an open window, an un-cut cell below the frontier, input above the plan's top) so `test_a_fully_published_descending_lane_owes_nothing_and_a_fresh_row_owes_one` refuses a lane charged a metered run per tick to re-read its own published history, and `test_the_stale_curator_watchdog_reports_the_edge_that_selected_it` reports the `GREATEST(curated_through, drain_through)` instant that selected the row rather than formatting a watermark a descent may legitimately never write; and the card's bound is a test (`test_the_first_committed_pass_reads_the_fresh_document_with_a_backlog_behind_it`) whose identical fixture FAILS against the parent commit |
 | `test_curator_event_identity.py` | One event, however often its session was re-pushed: the identity the feed, the gate, the watermark boundary, and the backlog share — with a discriminating test per identity part, so removing any one reddens a named test (`session_id`: two sessions saying the same words at one instant; `event_type`: a `tool_use` and its `tool_result` sharing one instant and payload; `created_at`: a re-asked turn; `md5(content)`: three contents under one batch timestamp), and `agent_name` pinned OUT of it so a re-import relabelled by another client stays one event; distinct-vs-raw backlog; the honest zero (a leftover of only the curator's own transcripts is not work); drain equality; an instant holding more events than the feed cap draining over consecutive runs instead of plateauing; and both endpoints publishing the honest number, `since`+`since_event` honoured by feed and backlog alike (a malformed or orphan event half is a 400), plus the render pins for the feed command the prompt hands the curator — it carries `--since-event` exactly when the lane stands inside an instant and is byte-identical otherwise |
 | `test_session_list_filters.py` | The Sessions list's server-side prefilters (`folder_id`, `agent`, `q`, paging `has_more` with an offset that partitions the (last_event_at DESC) order), the unconditional exclusion of the curator's own `agent-curate-` run transcripts — no parameter asks for them back, they survive paging, and they stay resolvable through the detail route (hidden, not deleted) — and the byte-identity guard that pins the shared clause builder's rendering and `_CURATOR_FEED_ELIGIBILITY` so the list can adopt the feed's classification without moving the feed's SQL by one byte |
 | `test_session_close_ingestion.py` | That a session closes only on its own close signal: turns alone, a transcript-shaped batch, and a real transcript upload all leave `finished_at` empty; `session_end` on the single-event and the batch endpoints each stamp the close at the instant their event row was stored; a close found anywhere in a batch closes it — including the shape the shipped plugin actually sends (no per-event time) and a close that arrives before any turn; a replayed older close cannot rewind one that landed, a newer close moves it forward, and activity after a close moves recency and nothing else. Two guards pin the shape of the fix rather than its behavior: the close event's name is one shared constant (`CLOSE_EVENT_TYPE`), and `sessions.finished_at` has exactly one SQL write site in `backend/` |
@@ -97,7 +200,7 @@ TEST_DATABASE_URL=postgresql://stash:stash@localhost:5432/stash_test \
 | `test_folder_curators.py` | One curator lane per project folder — its watermark seeded at the folder's first event, its model/endpoint pin digest-round-tripped, an inherited pin resolving byte-equal to the default curator's — and the lane that decides which curation it gets, asked once in `scoped_curation_service.workspace_for_agent`: a folder-bound curator reads one project's feed and writes one wiki folder, so it keeps the credential its own row names even under an owner with an activated developer workspace (gate passes with no backend `ANTHROPIC_API_KEY`, the resolved endpoint is the box it pins, the prompt is the folder prompt), while the External-wiki curator and that workspace's own Memory curator stay on the scoped dispatch, whose provider is now answered by the backend's own configuration rather than by one key (`test_llm_provider.py`). The ingest rewind's twin discrimination lives beside it: `test_repushed_history_does_not_reopen_the_workspace_watermark` parks the position, imports genuinely old history to prove a real import still reopens it, then re-pushes the same event to prove the twin does not; `test_mixed_batch_rewinds_only_to_the_genuinely_new_event` runs the shape a real engine capture arrives in - yesterday's transcript lines again AND the task's new terminal line in ONE batch - and pins that the position lands on the fresh line alone (`fresh - 1 us`, event half cleared), so the twins' older instants cannot drag it back. That second test is the only one of the two that can see a misfire at all: the first asserts the very instant a rewind of its own re-push would land on, so it passes whether or not the guard fires |
 | `test_curator_session_id_width.py` | The digest phase of a two-phase run must carry a session id that fits the column it is written into: the production `build_digest_turn` builder under both stamp shapes (the minute beat, and the manual dispatch's second precision, which exists so a manual run never shares a session with the minute's scheduled run) is pinned by exact shape and length against the real `history_events.session_id` limit read from `information_schema`; the real writer `memory_service.push_event` stores the 71-character manual-shape id byte-for-byte (the pre-`0267` founder-stack crash was asyncpg's `StringDataRightTruncationError`), and the ingest model's `max_length` must equal the column width, so `POST /events` can never accept what the column would reject |
 | `test_first_day_curator.py` | First-day curator tick, and the ingest rewind re-opening the cursor that imported history predates |
-| `test_agent_schedule_alerts.py` | Beat dispatch, designed skips, and the stale-watermark / failing-curator alerts — each of them in the mode it claims: an unset `ALERT_SLACK_*` pair is a mode, so the run-failure handler and the daily curator watchdog record what they decided (the agent row, the `logger.exception`/`logger.error` line) and never ask the Slack transport for a delivery, while the configured twin of each path keeps the delivery and stays loud when it genuinely fails — a Slack transport that is down raises `ConnectionError` out of the handler after the run is already recorded as failed and its lane lock released, because a log is not delivery. The disabled run test is also the proof that a failure inside the reporting path cannot replace the run's own cause: it asserts the agent's error on the row and the lane lock released, having first shown the lock was held when the run died. The third case runs the real `send_alert` on the halfway configuration an operator reaches by setting the two variables and skipping the Slack install — no `slack_bot_installs` row — and pins what that log then says: the run's cause is on the row and logged with its traceback, the `ALERT:` line names what the alarm meant to report, and the install error that escapes is the task's own loud failure while the run's cause stays on the row — the alarm's problem never becomes the record of why the run died. It is also where the automatic drain cadence is pinned, the row for a dedicated backlog-drain test having been removed once that beat stopped existing: a lane that still owes input is re-dispatched only by the catch-up chain — by a run that finished a batch, and since STAS-438 also by a run its own ceiling cut off after checkpointing at least one pass, never by one that checkpointed nothing — so that chain's ceiling - not a beat entry - is what decides how fast a backlog drains. It also pins the catch-up ceiling as a function of the curator allowance rather than a constant, in both directions — the derived ceiling equals the floor at default settings, so a default install cannot drift by one run, and at a raised `FREE_CURATOR_RUNS_PER_MONTH` the bound a pass actually claims is the widened one, since a chain that planned 10 but claimed 7 would still have stopped at 7 — and it pins that an allowance-frozen lane is reported: runs spent against the allowance and the pending event count reach the alert, and an unrelated older `last_run_error` seeded on that row is asserted absent — `mark_run_skipped` owns the whole skip resolution now and clears the error column on every designed skip, so a line built from that column would name a cause that has nothing to do with the stop |
+| `test_agent_schedule_alerts.py` | Beat dispatch, designed skips, and the stale-watermark / failing-curator alerts — each of them in the mode it claims: an unset `ALERT_SLACK_*` pair is a mode, so the run-failure handler and the daily curator watchdog record what they decided (the agent row, the `logger.exception`/`logger.error` line) and never ask the Slack transport for a delivery, while the configured twin of each path keeps the delivery and stays loud when it genuinely fails — a Slack transport that is down raises `ConnectionError` out of the handler after the run is already recorded as failed and its lane lock released, because a log is not delivery. The disabled run test is also the proof that a failure inside the reporting path cannot replace the run's own cause: it asserts the agent's error on the row and the lane lock released, having first shown the lock was held when the run died. The third case runs the real `send_alert` on the halfway configuration an operator reaches by setting the two variables and skipping the Slack install — no `slack_bot_installs` row — and pins what that log then says: the run's cause is on the row and logged with its traceback, the `ALERT:` line names what the alarm meant to report, and the install error that escapes is the task's own loud failure while the run's cause stays on the row — the alarm's problem never becomes the record of why the run died. It is also where the automatic drain cadence is pinned, the row for a dedicated backlog-drain test having been removed once that beat stopped existing: a lane that still owes input is re-dispatched only by the catch-up chain — by a run that finished a batch, and since STAS-438 also by a run its own ceiling cut off after checkpointing at least one pass, never by one that checkpointed nothing — so that chain's ceiling - not a beat entry - is what decides how fast a backlog drains. It also pins the catch-up ceiling as a function of the curator allowance rather than a constant, in both directions — the derived ceiling equals the floor at default settings, so a default install cannot drift by one run, and at a raised `FREE_CURATOR_RUNS_PER_MONTH` the bound a pass actually claims is the widened one, since a chain that planned 10 but claimed 7 would still have stopped at 7 — and it pins that an allowance-frozen lane is reported: runs spent against the allowance and the pending event count reach the alert, and an unrelated older `last_run_error` seeded on that row is asserted absent — `mark_run_skipped` owns the whole skip resolution now and clears the error column on every designed skip, so a line built from that column would name a cause that has nothing to do with the stop; and the stale-watermark measure is `GREATEST(curated_through, drain_through)` rather than the watermark alone, because a descending lane keeps its watermark behind it by design — `test_a_descending_curator_that_moved_its_drain_forward_stays_quiet` reddens when that clause is reverted, and a lane whose drain edge never moved is still paged |
 | `test_curator_no_credential_signal.py` | The self-host profile with no model at all — no `ANTHROPIC_API_KEY`, no connected endpoint, and the real resolver unpatched because a patched one proves only that the branch exists: every tick records `skipped_no_credential` with `last_run_error` still NULL and records it again the next tick, the beat says the block out loud at WARNING naming both remedies, `/me/curators` already hands the outcome to the client (the premise the UI stands on), the stale-curator watchdog still refuses to page that skip specifically (the one skip it does page, `skipped_credits`, is pinned in `test_agent_schedule_alerts.py` — see the row above), and a resolved run overwrites the column the badge self-clears from. Its STAS-412 half pins what the surfaces are given instead of silence: `free_runs_per_month` travels on both curator envelopes as the account's own ceiling or `None` for the accounts that have none (Pro, internal, and enterprise alike, because `is_pro` is what lifts it), each curator row carries its own `month_run_count` rather than an account aggregate, and a count left over from a past month is reported as zero spent while the row keeps what it recorded — the endpoint states the current period, never the stale column a lane that stopped being charged carries forever |
 | `test_curator_credit_metering.py` | The credit metering itself, driven through the real beat and the real route with the resolver unpatched: a tick that resolves `skipped_credits` never spends a run (the counter is unmoved across two consecutive due ticks — the defect this card is named for, and red before the fix), the eleventh tick after ten worked runs refuses at 10 rather than 11 while still consuming its clock slot, and every designed skip (`skipped_no_credential`, `skipped_no_changes`) is net zero and still stamps `last_run_at` and clears `last_run_error`. Metering is one predicate over the credential the run dials, so on one beat the customer's-endpoint lane leaves the counter at zero and stamps its tick while a cloud lane moves it by exactly one, and no `is_curator` branch around the counter is allowed for either — the same predicate meters a non-curator scheduled agent. A refund can only return what its lane paid: a failed or escaped box-lane run decrements nothing (pinned through the guard's own threading, not by patching `mark_run`), a cloud lane's refund still comes back exactly once. The ordering this card chose is pinned as a decision: with the allowance spent and no runnable credential at once the beat records `skipped_no_credential` where it used to record `skipped_credits`, and the run-now route answers the connect-a-model 402 detail where it answered the allowance one — same status, more actionable sentence, counter unmoved either way. And a manual run on a switched-off curator on a box lane really runs, unmetered, because the guard reads the explicit platform-trigger keyword rather than inferring it from `metered` |
 | `test_agent_run_resolution.py` | That a curator lane is never left `started` and never resolved wrongly. The in-process guard: a soft-time-limit escape, a `BaseException` that `except Exception` cannot catch, and an escape out of a body that resolved nothing each resolve the lane with a named cause, while an escape after a recorded success leaves that verdict alone — proven through the real `_TurnLock.release` seam for both task bodies, because the release runs after `mark_run_succeeded` and a Redis failure there must neither stamp `failed` over `ran` nor fire `mark_run_failed`'s refund on a credit the run legitimately spent (the nightly body is pinned separately, since it never refunds on the happy path). A guard whose own repair fails still propagates the original escape, an escape before the run was metered invents no failure, and an unmetered escape refunds nothing where a metered one refunds its credit exactly once. The beat reaper for deaths no process survives: a lane aged past the run-lock TTL is resolved, its run lock released, and reported in exactly one operator alert that names the lane and says the allowance was untouched; a younger `started` lane is left for the run still executing, which is why the sweep's age is the very TTL it replaces. A lane its owner paused between the dispatch and the run's own gate is swept too — selection never conditions on the lane looking runnable — and the sweep reaches its repair in either alert mode: where this installation sends no operational alerts nothing is delivered and the sweep's own summary line is the record, while where they are configured a delivery that genuinely fails (`ConnectionError`) still propagates, because the compare-and-set and the lock drop are one committed write that precedes any alert. A lane that resolved itself between the sweep's SELECT and its write is not touched by the compare-and-set, a second pass resolves nothing, and a `skipped_*` lane is none of its business. The resolver's own contract: it flips `started` rows once, names its cause, and refuses lanes that never ran (NULL) or already carry a verdict. And the wall's own cut is proven on the lane that produced the founder failure: a cancellation landing mid-`anext` releases the generator's in-flight pull before anything closes, so the harness stream's own `finally` runs, nothing raises `aclose(): asynchronous generator is already running`, and the personal-lane wall ends as `RunCeilingExceeded` naming its seconds and the unread position it stopped at rather than as a laundered `RuntimeError`. A beat tick dispatched for an agent whose `run_mode` is no longer `scheduled` resolves its own charged row at that exit — `failed` with a cause naming the mode it found, and its credit moved once by the same compare-and-set — while the arms that defer to a run in flight still write nothing and keep their single refund untouched. And the harness records `exit=<code>` plus a bounded redacted stderr tail for a turn that ends badly — including a turn that also reported an in-stream error, which used to discard both — while a turn that ends well records nothing, because there is no failure to describe |
@@ -171,8 +274,10 @@ marker outside the CAS are deliberate re-reads, not run bookkeeping: the ingest 
 its own question and must not borrow the feed's answer: the feed picks one representative of k
 identical rows by smallest id, which is sound there because any copy carries the same words, but ids
 come from `gen_random_uuid()` and carry no insertion order, so that tie-break calls a re-pushed twin
-fresh about half the time (49.3% over 2,000 measured pairs) and reopens what the curator had already
-read. The rewind therefore excludes the whole batch it just inserted from its anti-join, so what
+fresh about half the time (976 of 2000 = 48.8% - one draw, carried by the `text` row at
+`2026-11-12T03:39:50.351Z` in `.fusion/tasks/STAS-376/agent-log.jsonl`) and reopens what the curator
+had already read. The rewind therefore excludes the whole batch it just inserted from its anti-join,
+so what
 remains is prior presence (both directions in `test_folder_curators.py`), the folder-curator
 rewind in `agent_service.rewind_folder_curator_for_sessions` (filing sessions into a curated
 project reopens that project curator's position —
@@ -263,7 +368,22 @@ hand-stamped, never NULL while a plan or a slot stands. `curation_service.drain_
 the only place that arithmetic lives, and
 `test_the_derived_instant_is_the_oldest_uncomposed_slot_and_never_null` beside
 `test_a_hand_edited_column_beside_parts_raises_rather_than_being_repaired`
-(`backend/tests/test_drain_fan_out.py`) hold both halves. A run that checkpointed a drain into the
+(`backend/tests/test_drain_fan_out.py`) hold both halves. A DESCENT is the second kind of drain and
+it derives from the other end: `max(published, the surviving slots' through)`, where `published` is
+the newest window edge already committed and is seeded at the live `curated_through` rather than at
+the plan's seam — the seam is a guess at the newest end, so a seam-shaped seed would name ground no
+committed pass ever read, and the stale-curators alert reads this column directly. Because a descent
+publishes by PRUNING (the window that finished leaves the slot set, and it was the one holding the
+maximum), the column needs its own fence beside the per-slot one: `advance_drain` refuses a commit
+whose aggregate sits below where the column stands, which no slot fence can see. That raise is a
+boundary fence and not a reachable state for this lane's two writers — `prune_published_part` raises
+`published` to the window edge in the same statement that deletes the slot, and that is what makes
+the race safe — so what is pinned is the arithmetic it protects:
+`test_the_seeded_published_edge_is_the_watermark_and_never_the_seam`,
+`test_publishing_and_pruning_the_head_cell_leaves_the_column_where_it_stood` and
+`test_an_n_cell_descent_leaves_the_column_non_decreasing_across_every_commit`
+(`backend/tests/test_curator_drain_order.py`) hold ten commits, nine prunes and one direction. A run
+that checkpointed a drain into the
 watermark was therefore refused by the very clamp
 that makes the watermark safe and re-read its first slice on every dispatch until the worker killed
 the task (measured on the founder copy 2026-11-14: one dispatch worked 1437.8 s and died at Celery's

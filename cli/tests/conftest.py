@@ -122,6 +122,27 @@ def _plugin_data_dirs_stay_inside_the_test(monkeypatch, tmp_path):
     )
 
 
+@pytest.fixture(autouse=True)
+def _user_config_file_stays_inside_the_test(monkeypatch, tmp_path):
+    """Bind the user config file to this test's own tree.
+
+    ``cli.config`` fixes ``USER_CONFIG_FILE`` from ``Path.home()`` at import time, so
+    patching ``HOME`` afterwards cannot move it - ``isolated_hook_dispatch`` below
+    records the same trap for the plugin's own config binding. A test that reaches one
+    of this module's write helpers therefore writes the machine that ran the suite.
+    Headless ``--record`` calls ``save_recorded_paths([])`` on purpose
+    (``cli/main.py``), and an empty list is the value the product reads as record
+    everywhere, so a green CLI run widened whoever ran it to machine-wide recording and
+    machine-wide import scope while reporting nothing (STAS-484).
+    ``_plugin_data_dirs_stay_inside_the_test`` above exists for the same reasoning on
+    the other home-derived sink: one named binding per sink, patched for every test in
+    the package.
+    """
+    import cli.config as cli_config
+
+    monkeypatch.setattr(cli_config, "USER_CONFIG_FILE", tmp_path / ".stash" / "config.json")
+
+
 # Each plugin's config.py reads its own data dir from this env var at import time.
 _AGENT_DATA_DIR_ENV = {
     "claude": "STASH_CLAUDE_DATA",
