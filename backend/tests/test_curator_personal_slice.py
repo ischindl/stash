@@ -34,8 +34,16 @@ async def _owner(client: AsyncClient) -> UUID:
 
 
 async def _feed(pool, owner: UUID, sizes: list[int]) -> list[datetime]:
-    """One event per size, a minute apart, all ahead of any watermark a test holds."""
-    start = datetime.now(UTC) - timedelta(days=2)
+    """One event per size, a minute apart, all ahead of any watermark a test holds.
+
+    The feed sits INSIDE one drain part window (`CURATOR_DRAIN_PART_HOURS`) of now, which is
+    what keeps these tests on the personal-window path they are about: a lane whose oldest
+    unread event is older than one window is seeded a forward drain by `_plan_backlog_drain`
+    and spends its dispatch cutting windows instead of running the turn whose read/commit
+    agreement this file pins. A test here that wants the drain shape says so by feeding older
+    stamps.
+    """
+    start = datetime.now(UTC) - timedelta(hours=2)
     stamps = []
     for index, size in enumerate(sizes):
         at = start + timedelta(minutes=index)

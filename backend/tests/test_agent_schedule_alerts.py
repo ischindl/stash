@@ -1516,3 +1516,303 @@ async def test_a_curator_that_reached_no_position_at_all_is_not_selected(client,
         "the row was excluded by something other than its NULL positions, so the check above "
         "proves nothing about GREATEST"
     )
+
+
+# ---------------------------------------------------------------------------
+# The chain's progress oracle for a DRAINED lane (STAS-512).
+#
+# The gate that decides whether a curator gets another pass today compares the row before
+# the run against the row after it. For a draining lane it compared the whole `drain_cursor`
+# jsonb — and that jsonb is also where `claim_drain_part` writes a slot's
+# `claim_expires_at`, so a dispatch that claimed a part, spent nothing, and committed
+# nothing still made the jsonb compare unequal. On the founder stack each of the four wiki
+# lanes carried `last_run_outcome: failed` with `catchup_runs` stuck at 1: a part the row's
+# wall cut left no committed edge, and the next link was refused even when a sibling slot
+# had committed one seconds earlier. These three pin which movements the gate may call
+# progress: a committed edge, and nothing else.
+# ---------------------------------------------------------------------------
+
+HISTORICAL = datetime(2020, 1, 1, tzinfo=UTC)
+
+
+def _chain_stubs(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    """The outside world a chained personal pass touches, stubbed the way this file stubs
+    it everywhere: a lane with no workspace (so the chain asks the cost question, not the
+    entitlement one), a self-funded endpoint (STAS-448: what admits a chained pass is what
+    it costs), and the celery queue recorded instead of called.
+    """
+    from backend.services import scoped_curation_service
+
+    async def no_workspace(_):
+        return None
+
+    async def self_funded(*_a, **_k):
+        return False
+
+    async def something_left(*_a, **_k):
+        return True
+
+    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", no_workspace)
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", self_funded)
+    monkeypatch.setattr(agent_schedules, "_pending_input", something_left)
+    queued: list[dict] = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
+    )
+    return queued
+
+
+@pytest.mark.asyncio
+async def test_a_bare_part_claim_is_not_the_progress_that_rearms_a_chain(
+    client, pool, monkeypatch, caplog
+):
+    """The defect in one assertion. A slot whose ONLY change is `claim_expires_at` — the
+    field `claim_drain_part` writes when a dispatch takes a part and commits nothing — must
+    not read as progress, or every cut part re-arms the chain on a lane that has got
+    nowhere, spending the day's bound on an unmoving cursor.
+    """
+    import logging
+
+    from backend.services import curation_service
+
+    from .test_drain_fan_out import _cut_cursor, _seed_drain
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    user_id = await _register(client)
+    agent = await agent_service.get_or_create_curator(user_id)
+    agent_id = agent["id"]
+    cursor, ids = _cut_cursor(HISTORICAL, 24, 2, max_open=4)
+    await _seed_drain(pool, agent_id, curation_service.drain_derived_through(cursor), cursor)
+    queued = _chain_stubs(monkeypatch)
+
+    before = await agent_service.get_agent_by_id(agent_id)
+    await pool.execute(
+        "UPDATE agents SET drain_cursor = jsonb_set(drain_cursor,"
+        " '{parts," + ids[0] + ",claim_expires_at}',"
+        " to_jsonb(now() + interval '900 seconds')) WHERE id = $1",
+        agent_id,
+    )
+    after = await agent_service.get_agent_by_id(agent_id)
+    assert after["drain_cursor"] != before["drain_cursor"], (
+        "the fixture did not change the jsonb, so this test would pass on a broken gate"
+    )
+    assert curation_service.drain_newest_edge(after["drain_cursor"] or {}) == (
+        curation_service.drain_newest_edge(before["drain_cursor"] or {})
+    ), "the fixture moved a committed edge, which is not the shape under test"
+
+    await agent_schedules._queue_curator_catchup(
+        before, datetime.now(UTC), 2, drained=True, after_ceiling=True
+    )
+    assert queued == [], "a bare claim re-armed the chain"
+    assert any("guard=no_progress" in r.getMessage() for r in caplog.records), (
+        "the chain stopped without naming its guard, so it still reads as a stall"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cut_part_with_a_sibling_committed_edge_continues_the_chain(
+    client, pool, monkeypatch, caplog, sprite_exec
+):
+    """The other side of that gate, and the case the founder lanes were denied: the cut part
+    committed nothing itself, but its SIBLING committed an edge while the cut turn ran. The
+    drain moved, so the chain continues, and the pass it dispatches is a catch-up pass whose
+    durable per-day claim is what turns `catchup_runs` from 1 into 2.
+
+    `catchup_runs` is the number that was stuck at 1 on all four lanes, so the re-armed
+    dispatch is executed as its worker would execute it rather than only inspected: the
+    counter moving is the evidence that the chain really resumed and not merely spoke.
+    """
+    import logging
+
+    from backend.services import curation_service
+
+    from .test_drain_fan_out import _cut_cursor, _seed_drain
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    user_id = await _register(client)
+    agent = await agent_service.get_or_create_curator(user_id)
+    agent_id = agent["id"]
+    cursor, ids = _cut_cursor(HISTORICAL, 24, 2, max_open=4)
+    await _seed_drain(pool, agent_id, curation_service.drain_derived_through(cursor), cursor)
+    await pool.execute(
+        "UPDATE agents SET catchup_runs = 1, catchup_window_started = now() WHERE id = $1",
+        agent_id,
+    )
+    queued = _chain_stubs(monkeypatch)
+    # The resumed pass plans and coordinates; it spends no turn of its own. The parts it
+    # hands off are recorded here rather than executed, exactly as the two tests above
+    # record the chain's own dispatches.
+    monkeypatch.setattr(agent_schedules.run_curator_part, "apply_async", lambda *a, **k: None)
+    before = await agent_service.get_agent_by_id(agent_id)
+    assert await pool.fetchval("SELECT catchup_runs FROM agents WHERE id = $1", agent_id) == 1
+
+    # The sibling's commit: its slot now carries the edge a turn would have left there.
+    committed = curation_service.slot_instant(cursor["parts"][ids[1]], "to")
+    await pool.execute(
+        "UPDATE agents SET drain_cursor = jsonb_set("
+        "drain_cursor, '{parts," + ids[1] + ",through}', to_jsonb($2::text)) WHERE id = $1",
+        agent_id,
+        committed.isoformat(),
+    )
+    moved = await agent_service.get_agent_by_id(agent_id)
+    assert curation_service.drain_newest_edge(moved["drain_cursor"] or {}) == committed
+
+    await agent_schedules._queue_curator_catchup(
+        before, datetime.now(UTC), 2, drained=True, after_ceiling=True
+    )
+    assert len(queued) == 1, queued
+    dispatch = queued[0]["kwargs"]
+    assert dispatch["catchup"] is True and dispatch["catchup_remaining"] >= 1, (
+        "the re-arm dispatched an ordinary run, which spends no per-day claim"
+    )
+
+    await agent_schedules._run_curator_now(
+        agent_id,
+        metered=dispatch["metered"],
+        catchup_remaining=dispatch["catchup_remaining"],
+        catchup=True,
+        platform_initiated=True,
+    )
+    row = await pool.fetchrow(
+        "SELECT catchup_runs, drain_through, drain_cursor FROM agents WHERE id = $1", agent_id
+    )
+    assert row["catchup_runs"] == 2, (
+        "the chain spoke but the day's claim was never spent: this is the number that sat"
+        " at 1 on every founder lane while its backlog grew"
+    )
+    assert row["drain_cursor"]["parts"], "the resumed run retired the plan it was resuming"
+
+
+@pytest.mark.asyncio
+async def test_a_cut_part_with_no_commit_anywhere_still_halts_at_no_progress(
+    client, pool, monkeypatch, caplog
+):
+    """The bound survives the fix. A cut part whose run committed nothing anywhere IS the
+    no-progress case the gate exists for; re-arming there would let a lane burn its whole
+    day's bound — the founder's 96 passes — on slots that never move. The re-arm is for a
+    sibling that moved, never for a part that did not.
+    """
+    import logging
+
+    from backend.services import curation_service
+
+    from .test_drain_fan_out import _cut_cursor, _seed_drain
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    user_id = await _register(client)
+    agent = await agent_service.get_or_create_curator(user_id)
+    agent_id = agent["id"]
+    cursor, _ids = _cut_cursor(HISTORICAL, 24, 2, max_open=4)
+    await _seed_drain(pool, agent_id, curation_service.drain_derived_through(cursor), cursor)
+    queued = _chain_stubs(monkeypatch)
+
+    before = await agent_service.get_agent_by_id(agent_id)
+    await agent_schedules._queue_curator_catchup(
+        before, datetime.now(UTC), 2, drained=True, after_ceiling=True
+    )
+    assert queued == [], "a cut that followed no commit anywhere re-armed the chain"
+    halt = [r.getMessage() for r in caplog.records if "guard=no_progress" in r.getMessage()]
+    assert len(halt) == 1, halt
+
+
+@pytest.mark.asyncio
+async def test_the_beat_tick_that_seeds_a_drain_charges_itself_once_and_runs_no_turn(
+    client, pool, monkeypatch, caplog, sprite_exec
+):
+    """The tick that opens the door spends ONE run of the monthly allowance, not two.
+
+    `_dispatch_due_agent` charges the tick it dispatches (`mark_run`) before the run body
+    ever starts, and the door fires inside that body. A body that then charged again for the
+    seeded pass would bill the user a second run for the same tick, and a body that handed
+    `metered=True` down into the seeded pass would spend the allowance of a lane that is
+    about to run a whole gate of parts. So the answer the hand-off passes is measured here
+    rather than reasoned about: one `mark_run` for the tick, `metered=False` into the seed.
+
+    The other half is that the tick spends NO turn of its own. `_run_scheduled_locked` has no
+    planned-drain branch, and `advance_drain` refuses an un-parted pass on a planned row, so a
+    tick that seeded and then ran would fail on the row it just seeded. The lane is handed to
+    the coordinator instead, which is what `run_curator_part` arriving and
+    `sprite_agent_service.run_scheduled` never being called together prove.
+
+    `sprite_exec` is requested for its fake Redis: the run fence this path takes is a
+    Redis key, not a harness turn.
+    """
+    import logging
+
+    from backend.services import agent_auth, curation_service, sprite_agent_service
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    user_id = await _register(client)
+    agent = await agent_service.get_or_create_curator(user_id)
+    agent_id = uuid.UUID(str(agent["id"]))
+    # Due on the next tick, three days behind, and with unread material older than one
+    # window: the exact geometry the founder lanes sat in, which is what opens the door.
+    watermark = datetime.now(UTC) - timedelta(days=3)
+    await pool.execute(
+        "UPDATE agents SET schedule_cron = '* * * * *', last_run_at = $2, curated_through = $3, "
+        "curated_through_event_id = NULL WHERE id = $1",
+        agent_id,
+        datetime.now(UTC) - timedelta(minutes=5),
+        watermark,
+    )
+    await memory_service.push_event(
+        user_id,
+        "test",
+        "user_message",
+        "three days of unread feed",
+        user_id,
+        f"sess-{uuid.uuid4()}",
+        created_at=watermark + timedelta(hours=1),
+    )
+
+    async def resolved_credential(user_id, prefer_provider=None, model_id=None, credential_id=None):
+        return _runnable_cloud_auth()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "the tick that seeded ran a turn of its own: a planned row refuses an "
+            "un-parted pass, so this turn could only have failed on the row it just seeded"
+        )
+
+    dispatched: list[tuple] = []
+    parts: list = []
+    monkeypatch.setattr(agent_auth, "resolve", resolved_credential)
+    monkeypatch.setattr(sprite_agent_service, "run_scheduled", forbidden)
+    monkeypatch.setattr(
+        agent_schedules.run_scheduled_agent,
+        "delay",
+        lambda *a, **k: dispatched.append(a),
+    )
+    monkeypatch.setattr(
+        agent_schedules.run_curator_part, "apply_async", lambda *a, **k: parts.append((a, k))
+    )
+
+    assert await agent_schedules._run_due() == 1, "the beat did not dispatch this curator's tick"
+    assert len(dispatched) == 1, dispatched
+    charged = await pool.fetchval("SELECT month_run_count FROM agents WHERE id = $1", agent_id)
+    assert charged == 1, "the beat's own dispatch did not charge this tick exactly once"
+
+    # The dispatched body, run as the worker runs it. `metered=True` is the answer
+    # `_dispatch_due_agent` resolved and handed along with this tick.
+    await agent_schedules._run_scheduled_agent(agent_id, "stas512-seed-tick", metered=True)
+
+    row = await pool.fetchrow(
+        "SELECT month_run_count, last_run_outcome, drain_through, drain_cursor"
+        " FROM agents WHERE id = $1",
+        agent_id,
+    )
+    assert row["month_run_count"] == charged, (
+        "the seeded tick charged the monthly allowance a second time: the beat already "
+        "charged it in `_dispatch_due_agent`, so the hand-off owes `metered=False`"
+    )
+    assert row["drain_through"] == watermark, (
+        "the tick the door opened did not leave a drain rooted at its own watermark behind"
+    )
+    assert curation_service.drain_is_planned(dict(row)), (
+        "a seeded row was handed over unplanned, so no coordinator would ever run it"
+    )
+    assert parts, "the tick seeded a plan and then handed nothing to the part coordinator"
+    assert row["last_run_outcome"] == "ran", (
+        "the seeded tick did not resolve its own row: a `started` outcome left behind is the "
+        "orphan this file's whole existence is about"
+    )

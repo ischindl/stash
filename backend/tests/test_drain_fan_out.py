@@ -1534,3 +1534,289 @@ async def test_the_endpoint_gauge_admits_every_room_it_has_before_it_refuses(
     assert len(part_env.digest_calls) == 1, "the room freed by a release was never granted"
     ran = await _stored(pool, agent_id)
     assert ran["drain_cursor"]["parts"][second]["state"] == "done"
+
+
+# ---------------------------------------------------------------------------
+# The backlog door that seeds a personal lane's first drain (STAS-512).
+#
+# The four founder wiki lanes sat 20 days behind with `drain_through` NULL because the
+# personal lane's only seeder was gated on `full_history` — a flag the developer backfill
+# route alone produces — so a lane nobody buttoned asked no backlog question at any age.
+# These three pin the door that replaced that absence: what it refuses, what it refuses to
+# root the drain at, and which feed it is even allowed to measure.
+# ---------------------------------------------------------------------------
+
+
+async def _watermark_at(pool, agent_id: UUID, at: datetime) -> None:
+    await pool.execute(
+        "UPDATE agents SET curated_through = $2, curated_through_event_id = NULL WHERE id = $1",
+        agent_id,
+        at,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_inside_the_newest_window_is_declined_out_loud(
+    client: AsyncClient, pool, caplog
+):
+    """A lane one short window behind stays on the plain watermark path — and SAYS so with
+    the number it measured and the threshold it failed. The refusing half matters as much
+    as the opening half: before this door existed, a lane that never drained was
+    indistinguishable from a lane that stalled, and a reader could only tell them apart by
+    querying `drain_through` and guessing which NULL meant which. `drain_cursor` stays empty
+    beside the NULL column: an empty pair IS the seed's absence, and a door that wrote a
+    pair here would hand the lane a plan it never earned."""
+    import logging
+
+    from backend.tasks import agent_schedules
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    now = datetime.now(UTC)
+    watermark = now - timedelta(hours=3)
+
+    await _watermark_at(pool, agent_id, watermark)
+    # The only unread material sits two hours back: inside one 24-hour window.
+    await _push_events(client, key, [_turn("in-window", "this morning", now - timedelta(hours=2))])
+
+    row = await agent_service.get_agent_by_id(agent_id)
+    assert await agent_schedules._plan_backlog_drain(row, now=now) is None, (
+        "a lane inside one window was seeded a plan it does not need"
+    )
+
+    stored = await _stored(pool, agent_id)
+    assert stored["drain_through"] is None, "a declined door left a derived instant behind"
+    assert stored["drain_cursor"] == {}, "a declined door left slots behind"
+
+    declines = [
+        r.getMessage() for r in caplog.records if "guard=backlog_within_window" in r.getMessage()
+    ]
+    assert len(declines) == 1, declines
+    assert "oldest=" in declines[0] and "threshold=" in declines[0], (
+        "the refusal named neither the instant it measured nor the threshold it failed, so a"
+        " lane that stayed on the plain path still cannot be read as that decision"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_older_than_one_window_seeds_its_drain_at_the_watermark(
+    client: AsyncClient, pool, caplog
+):
+    """The door's other answer, and the one the founder lanes never got: older than one
+    window, so a plan appears — rooted at the lane's own watermark and NOT at
+    `DRAIN_BEGINNING`.
+
+    That root is the whole difference between this seed and the backfill seed. The drain
+    contract is that its backlog sits BEHIND the watermark, and a reader that consulted the
+    watermark would skip everything the drain had not reached; a drain seeded at the
+    sentinel over a lane that has curated for years re-reads — and re-writes — years of
+    ground the wiki already holds, at the owner's expense. The first slot's `from` is where
+    a reader can see which of the two seeds ran.
+    """
+    import logging
+
+    from backend.config import settings
+    from backend.tasks import agent_schedules
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    now = datetime.now(UTC)
+    watermark = now - timedelta(days=3)
+    await _watermark_at(pool, agent_id, watermark)
+    await _push_events(
+        client, key, [_turn("stale", "three days of unread", now - timedelta(days=3, hours=-1))]
+    )
+
+    row = await agent_service.get_agent_by_id(agent_id)
+    seeded = await agent_schedules._plan_backlog_drain(row, now=now)
+    assert seeded is not None, "a lane three windows behind was left on one pass a day"
+
+    stored = await _stored(pool, agent_id)
+    assert stored["drain_through"] == watermark, (
+        "the drain was not rooted at the lane's own watermark"
+    )
+    assert stored["drain_through"] != DRAIN_BEGINNING, (
+        "a lane that has curated for years was seeded the whole-corpus backfill seed, which"
+        " re-reads ground the wiki already holds"
+    )
+    parts = stored["drain_cursor"]["parts"]
+    first = parts[min(parts)]
+    assert curation_service.slot_instant(first, "from") == watermark, (
+        "the first window does not open FROM the watermark the lane stands on"
+    )
+    assert first["state"] == "open"
+    # The seed cuts every window up to its own seam target rather than one and waits: each
+    # window is a part a coordinator can pick up, and `cut_drain_windows`' planning gate is
+    # what bounds how many may stand open at once — this door adds no bound of its own.
+    target = curation_service.drain_seam_target(watermark, settings.CURATOR_DRAIN_PART_HOURS, now)
+    assert len(parts) == round((target - watermark) / timedelta(hours=24)), (
+        "the seed did not cut every window up to the seam it planned to"
+    )
+    assert len(parts) <= 2 * settings.CURATOR_DRAIN_MAX_CONCURRENT_TURNS, (
+        "the seed cut past the planning gate that bounds open parts"
+    )
+    assert min(parts) == part_id_of(watermark), (
+        "the window that opens the plan is not the one that starts at the watermark"
+    )
+    assert curation_service.drain_is_planned(seeded)
+
+    seeds = [r.getMessage() for r in caplog.records if "seeded a backlog drain" in r.getMessage()]
+    assert len(seeds) == 1, seeds
+    for named in ("floor=", "target=", "window_hours="):
+        assert named in seeds[0], (seeds[0], named)
+
+
+@pytest.mark.asyncio
+async def test_a_folder_bound_lane_measures_its_folder_and_refuses_the_rest(
+    client: AsyncClient, pool, caplog
+):
+    """The lane's own feed, never a hand-copied approximation of it: a folder-bound lane with
+    a stale year of material OUTSIDE its folder and a fresh event inside it is a lane that is
+    NOT behind, and a door that measured the whole corpus would seed it a drain over events
+    it is not allowed to read.
+
+    The unscoped reading is asked alongside the scoped one on purpose — it is the same
+    measurement over the same rows, and the difference between the two numbers is the folder
+    scope doing the only work this test is about.
+    """
+    import logging
+
+    from backend.tasks import agent_schedules
+
+    from .test_folder_curators import _file_session, _folder
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    now = datetime.now(UTC)
+    watermark = now - timedelta(days=75)
+    folder_id = await _folder(client, key, "Rozvrh")
+    # Out of the folder: two months of unread material, old enough to open the door.
+    await _push_events(
+        client, key, [_turn("elsewhere", "two months elsewhere", now - timedelta(days=60))]
+    )
+    # In the folder: one event this morning.
+    await _file_session(
+        client,
+        key,
+        uid,
+        pool,
+        "conv-rozvrh",
+        folder_id,
+        "seminars on tuesday",
+        at=now - timedelta(hours=2),
+    )
+    await pool.execute(
+        "UPDATE agents SET curator_folder_id = $2 WHERE id = $1", agent_id, UUID(folder_id)
+    )
+    await _watermark_at(pool, agent_id, watermark)
+
+    unscoped = await curation_service.oldest_un_read(uid, "internal", Position(watermark))
+    scoped = await curation_service.oldest_un_read(
+        uid, "internal", Position(watermark), UUID(folder_id)
+    )
+    assert unscoped == now - timedelta(days=60), (
+        "the unscoped reading lost the stale out-of-folder material it must still see"
+    )
+    assert scoped == now - timedelta(hours=2), (
+        "the folder-bound reading counted material outside its folder"
+    )
+
+    row = await agent_service.get_agent_by_id(agent_id)
+    assert await agent_schedules._plan_backlog_drain(row, now=now) is None, (
+        "the door seeded a drain over a backlog that exists only outside this lane's scope"
+    )
+    assert (await _stored(pool, agent_id))["drain_through"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_part_the_wall_cuts_hands_its_siblings_commit_to_the_chain(
+    client: AsyncClient, pool, monkeypatch, part_env, caplog
+):
+    """The founder lanes' exact shape, end to end. A part's turn is cut by the row's own
+    wall — it commits nothing — and while that turn was running a SIBLING part committed an
+    edge. The cut part re-enters the chain that already exists, and that chain's progress
+    gate decides on the sibling's edge rather than on the cut's emptiness.
+
+    The commit is written from inside the turn on purpose: the race is the subject. A
+    fixture that committed before the dispatch would test the gate, and this test is about
+    a part that has to notice something that happened after it loaded its row.
+    """
+    import logging
+
+    from backend.services import scoped_curation_service, sprite_agent_service
+    from backend.tasks import agent_schedules
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _digest_curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, second) = _cut_cursor(OLD, 24, 2, max_open=4)
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+    await _push_events(client, key, [_turn("w1", "work one", OLD + timedelta(hours=1))])
+    await _push_events(client, key, [_turn("w2", "work two", OLD + timedelta(hours=25))])
+
+    async def no_workspace(_):
+        return None
+
+    async def self_funded(*_a, **_k):
+        return False
+
+    async def something_left(*_a, **_k):
+        return True
+
+    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", no_workspace)
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", self_funded)
+    monkeypatch.setattr(agent_schedules, "_pending_input", something_left)
+
+    committed = curation_service.slot_instant(cursor["parts"][first], "to")
+
+    async def cut_by_the_wall(*_a, **_k):
+        # The sibling lands its edge while this turn is still spending its seconds.
+        await pool.execute(
+            "UPDATE agents SET drain_cursor = jsonb_set("
+            "jsonb_set(drain_cursor, '{parts," + first + ",through}', to_jsonb($2::text)),"
+            " '{parts," + first + ",state}', to_jsonb('done'::text)) WHERE id = $1",
+            agent_id,
+            committed.isoformat(),
+        )
+        raise sprite_agent_service.RunCeilingExceeded(
+            "Digest turn exceeded its wall of 570s", by_user=False
+        )
+
+    monkeypatch.setattr(sprite_agent_service, "run_chat", cut_by_the_wall)
+
+    with pytest.raises(sprite_agent_service.RunCeilingExceeded):
+        await agent_schedules._run_curator_part(agent_id, second, metered=False)
+
+    chains = [
+        kwargs for _args, kwargs in part_env.dispatched if kwargs and kwargs.get("catchup") is True
+    ]
+    assert len(chains) == 1, (
+        "a part cut by the wall did not re-enter the chain beside a sibling edge that had"
+        " already moved, which is the shape that held all four founder lanes at one pass a day"
+    )
+    assert chains[0]["metered"] is False, (
+        "the re-armed pass charged the monthly allowance the chain never charges"
+    )
+    refused = [r.getMessage() for r in caplog.records if "guard=no_progress" in r.getMessage()]
+    assert refused == [], refused
+
+    # AC4 in the same breath as AC3: the chain continued, and the cut part itself still
+    # advanced nothing. The re-arm is a claim about the SIBLING's committed edge, never a
+    # checkpoint for the window that was cut, so that window stays where the wall left it
+    # and a later dispatch resumes it from its own committed position.
+    after = await _stored(pool, agent_id)
+    cut_slot = after["drain_cursor"]["parts"][second]
+    assert curation_service.slot_instant(cut_slot, "through") is None, (
+        "the wall recorded an edge for the part it cut: a cut part commits nothing, so its "
+        "own window must stay uncommitted for the dispatch that resumes it"
+    )
+    assert cut_slot["state"] != "done", (
+        "a part the wall cut closed its own slot, which is a cursor move no commit earned"
+    )

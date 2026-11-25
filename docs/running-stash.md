@@ -271,6 +271,23 @@ Before starting:
   runs short to the floor instead of re-anchoring the grid, and it cannot repeat the failure above:
   its id names its own close and the floor beneath it is terminal, so no neighbouring slot is
   waiting to spend that second.
+- That same number is also the threshold at which a **personal** lane enters drain mode on its
+  own. A lane whose oldest un-curated feed event is at or below `now - CURATOR_DRAIN_PART_HOURS`
+  is seeded a forward drain at its next dispatch — any dispatch, including the beat's own tick —
+  and spends its passes as parts from then on. The question is asked of un-curated material only:
+  "is anything older than one window" is true forever, because every curated row stays older than
+  one window, so a lane that has curated for years would otherwise be re-judged on ground it has
+  already read. The drain is rooted AT that lane's watermark, never at the beginning of the corpus:
+  the whole-corpus seed is the developer backfill's, and rooting a lane's own drain at its
+  watermark is what keeps it from re-reading — and re-writing — years the wiki already holds.
+  A lane that is less than one window behind keeps the plain one-pass watermark path, and says so
+  in one INFO line naming the instant it measured and the threshold it failed, so a lane that
+  stayed put reads as a decision rather than as a stall. Entering drain mode this way changes no
+  bound: a day is still `CURATOR_CATCHUP_PASSES` passes per lane and `_chain_permitted`'s cost
+  refusal still stops the chain, and the seeding tick itself charges exactly one run. Raising
+  `CURATOR_CATCHUP_PASSES` raises what a day may spend, not what a day gets for free: every pass it
+  admits is a real model call billed on the operator's own endpoint and key, which is why the bound
+  is a number an operator sets deliberately rather than one a lane raises when it falls behind.
 - The scoped (developer-platform) lane reads its backlog from the newest end backwards, so a
   fresh upload is not queued behind the past. Its run works one **head cell** first — the fresh
   ground above the seam it captured when the run opened — and then descends through cells of

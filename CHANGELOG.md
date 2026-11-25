@@ -324,6 +324,31 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Fixed
 
+- A personal wiki curator that fell more than one window behind now starts draining instead of
+  waiting forever for a button nobody is going to press. Four of the founder's own wiki lanes had
+  been doing this for weeks: each one's backlog measured between 106 thousand and 41.7 million
+  characters of un-curated events, its oldest unread material dated to September, and its
+  `drain_through` still `NULL` — meaning it never entered drain mode, so every night it spent one
+  priced pass re-reading from its own watermark, could never finish what a 24-hour window of
+  reading cannot finish, and reported `failed` again. Drain mode itself was not broken; nothing
+  ever asked these lanes whether they needed it. The only thing that started a personal drain was
+  the Developer console's full-history backfill button, and the mechanism that starts a backlog
+  drain for the developer-platform lane was written for that lane alone. A personal lane is now
+  asked that question at every scheduled dispatch, including the nightly one: if its oldest
+  un-curated event is older than `CURATOR_DRAIN_PART_HOURS` (default 24) — the same number its
+  windows are cut at, so no new setting appears — it is seeded a forward drain that starts at its
+  own watermark, not at the beginning of its history, so nothing it has already curated gets read
+  or rewritten a second time. A lane less than one window behind keeps the plain path and says so,
+  naming the number it measured and the bound it failed, so a lane that stayed put reads as a
+  decision and not as a stall. Nothing about how fast a backlog may be chased changed: a day is
+  still `CURATOR_CATCHUP_PASSES` passes per lane, a free lane's next paid pass is still refused, and
+  the pass that does the seeding is still charged exactly once. Two defects that would have kept
+  the lanes stuck even once they entered drain mode are fixed alongside it: a part that the run
+  wall cut now lets its chain continue when a sibling part committed work while it was running —
+  previously only its own emptiness counted, so a cut stopped the chain on the pass that needed the
+  next one most — and a lane that resumed its chain spends its per-day catch-up claim, which is the
+  counter that sat frozen at 1 on all four of these lanes.
+
 - A document you upload today is now read by your developer curator today, instead of
   waiting behind everything it had never read. The developer-platform lane read its backlog
   oldest-first, one budgeted batch at a time, so on an account whose unread history is deeper

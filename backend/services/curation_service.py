@@ -2331,6 +2331,47 @@ async def curator_event_backlog(
     }
 
 
+async def oldest_un_read(
+    owner_user_id: UUID,
+    wiki: str,
+    position: Position,
+    folder_id: UUID | None = None,
+) -> datetime | None:
+    """The oldest instant this wiki's curator feed still has AHEAD of `position`, or None
+    when the feed holds nothing ahead of it.
+
+    This is the drain door's one measurement: the question "is this lane behind by more
+    than one window?" is answerable only about material the lane has NOT read, so the
+    caller compares this instant against `now - one window` and never asks about curated
+    ground, which is older than one window forever. It is the personal-lane reading of the
+    scoped lane's `top = seam - window` door (`scoped_curation_service.plan_descent`), and
+    it is the same question that function's docstring refuses to loosen.
+
+    One `SELECT min(he.created_at)` over `_feed_conditions` — the feed's own scope clauses,
+    never a hand-copied approximation — bounded by `instant_bound` and decided per row by
+    `row_ahead`, exactly as `curator_event_backlog` does them: the wide instant bound is
+    what the index serves, and the sharp pair question is what keeps a row the cursor has
+    passed out of the answer. `NEVER` (or a position with no instant) bounds nothing and
+    qualifies every row, so a lane that has never read is told "the whole corpus is
+    ahead", the same reading `has_changes_since` gives.
+
+    The canonical-row test is not spliced here, which IS the discipline those two queries
+    follow rather than a deviation from it: every copy of an identity group shares one
+    `created_at`, so a `min` comes back the same instant whether or not the re-imported
+    copies are admitted, while the anti-join would re-walk each row's own tie for an answer
+    that cannot differ. The folder-bound lane's answer is its folder's feed and nothing
+    else, because `folder_id` travels into `_feed_conditions` and is not filtered after.
+    """
+    pool = get_pool()
+    args: list = [owner_user_id]
+    where = _feed_conditions(wiki, position, None, args, folder_id, cursor_bound=instant_bound)
+    ahead = row_ahead(args, position, "he.created_at", "he.id")
+    return await pool.fetchval(
+        f"SELECT min(he.created_at) FILTER (WHERE {ahead}) FROM history_events he WHERE {where}",
+        *args,
+    )
+
+
 async def curator_readout(
     owner_user_id: UUID, agent: dict, *, folder_id: UUID | None = None
 ) -> dict:

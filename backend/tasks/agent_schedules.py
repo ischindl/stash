@@ -573,6 +573,17 @@ async def _run_curator_locked(
     # actually loaded — captured BEFORE the drain pair below replaces what the run READS,
     # which must not change what the run may write against.
     read = curation_service.position_of(agent)
+    # A personal lane further behind than one part window gets its drain seeded here, on the
+    # one codepath every scheduled personal dispatch reaches. Until now the only personal
+    # seeder was the branch below, gated on `full_history` — a flag the developer backfill
+    # route is the sole producer of — so a lane nobody buttoned never entered drain mode at
+    # any age, and spent one priced pass on its watermark every night. `full_history` skips
+    # the door: that dispatch asked for the WHOLE corpus from `DRAIN_BEGINNING`, and rooting
+    # it at the watermark would quietly shrink the backfill a human asked for.
+    if workspace is None and not full_history:
+        seeded = await _plan_backlog_drain(agent, now=datetime.now(UTC))
+        if seeded is not None:
+            agent = seeded
     # A history drain reads and writes its own resumable pair, never the watermark: the
     # backlog it works through sits behind a watermark that is monotone by contract, so a
     # run that checkpointed into the watermark would be refused by the very clamp that
@@ -789,6 +800,27 @@ async def _run_curator_part(agent_id: UUID, part_id: str, metered: bool) -> None
             await _run_drain_part(agent, part_id, read_position, slot_to, metered)
     except sprite_agent_service.TurnInProgress:
         logger.info("drain part=%s agent=%s declined guard=lane_lock_held", part_id, agent_id)
+    except sprite_agent_service.RunCeilingExceeded:
+        # The wall ended a part that had committed nothing yet, which is exactly the shape
+        # the chain's progress gate was built to stop — unless a SIBLING part committed an
+        # edge since this row was loaded, in which case the day still has bound left and the
+        # unread tail is still owed, and stopping here would cost the lane the rest of its
+        # passes until tomorrow's tick. So the cut part re-enters the ONE chain that already
+        # exists and lets its own progress gate decide: the row handed over is the snapshot
+        # taken before `claim_drain_part` wrote its claim into the cursor, so a bare claim is
+        # not offered to that gate as progress, and a cut that follows no commit anywhere
+        # still halts at `guard=no_progress`. No second chain, ceiling, or cost gate is
+        # invented here — `remaining` is the same `ceiling - 1` an un-parted turn hands, and
+        # `claim_catchup` bounds the day independently of it.
+        await _dispatch_curator_catchup(
+            agent,
+            datetime.now(UTC),
+            curator_catchup_pass_ceiling() - 1,
+            workspace=None,
+            after_ceiling=True,
+            drained=True,
+        )
+        raise
 
 
 async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, metered: bool) -> None:
@@ -1384,17 +1416,33 @@ async def _coordinate_drain_parts(agent: dict, *, compose_here: bool = False) ->
         )
 
 
-async def _plan_new_drain(agent: dict) -> None:
-    """Cut the FIRST window of a fresh full-history drain, ending it at the corpus's
-    first event rather than at one window's width from `DRAIN_BEGINNING`.
+async def _plan_new_drain(
+    agent: dict, *, floor: datetime | None = None, target: datetime | None = None
+) -> list[str]:
+    """Cut the FIRST windows of a fresh drain, rooted wherever this seed says to root.
 
-    A part's width is a granularity, and a granularity measured in hours is honest
-    for recorded history; year one is not recorded history. Cutting the first window
-    `part_hours` from the sentinel would open windows through empty millennia — up to
-    the planning gate's worth of them, every one claiming a dispatch to find no rows
-    — before the drain's first real row. The first event's instant is what makes the
-    first window mean something, and one indexed `min(created_at)` is how the
-    coordinator learns it: the plan's forward generation stays a pure function.
+    Two seeds share one function because they are one decision asked twice: what a drain
+    starts FROM, and what it is planned UP TO.
+
+    `floor` is the instant the row's pair is seeded at. `None` — the answer a full-history
+    backfill gives — leaves the pair alone, which reads as `DRAIN_BEGINNING`: the whole
+    corpus is the backlog, and the first window spans the empty head from the sentinel to
+    `target` (see `cut_drain_part`'s sentinel arm). A named floor is written as the raw
+    pair through `agent_service.advance_drain` before the cut, in the SAME transaction, so
+    a lane never carries a plan whose starting instant is not on its row. That call is the
+    only lawful way to give an unplanned row a starting instant: its unplanned arm fences on
+    `stored_at == read_at` (both None here) and derives nothing, and its planned arm refuses
+    this write outright — which is what makes the pair a seed rather than a claim of
+    progress. `cut_drain_windows` then re-reads the locked row in that same transaction, so
+    the first window opens FROM the floor rather than from the sentinel.
+
+    `target` is the seam the plan is cut up to. `None` looks up the corpus's first event, so
+    a corpus-covering drain's first window means something instead of opening the planning
+    gate's whole allowance of empty year-1900s windows. A caller that already named a floor
+    names its own seam, because `drain_seam_target` anchors the grid on that floor and every
+    later seam stays on it.
+
+    Returns the part ids this call cut, so the caller's log line can name them.
     """
     from ..config import settings
     from ..database import get_pool
@@ -1403,24 +1451,105 @@ async def _plan_new_drain(agent: dict) -> None:
 
     agent_id = UUID(str(agent["id"]))
     owner = UUID(str(agent["user_id"]))
-    first_event = await get_pool().fetchval(
-        "SELECT min(created_at) FROM history_events WHERE owner_user_id = $1", owner
-    )
-    # A corpus minimum behind the sentinel (a client's absurd `created_at`) would put
-    # the first target before the first `from` and plan nothing at all; clamping keeps
-    # the plan alive, and `DRAIN_BEGINNING`'s own docstring names the rows it cannot
-    # reach.
-    target = first_event if first_event is not None else datetime.now(UTC)
-    if target <= DRAIN_BEGINNING:
-        target = DRAIN_BEGINNING + timedelta(microseconds=1)
+    if target is None:
+        first_event = await get_pool().fetchval(
+            "SELECT min(created_at) FROM history_events WHERE owner_user_id = $1", owner
+        )
+        # A corpus minimum behind the sentinel (a client's absurd `created_at`) would put
+        # the first target before the first `from` and plan nothing at all; clamping keeps
+        # the plan alive, and `DRAIN_BEGINNING`'s own docstring names the rows it cannot
+        # reach.
+        target = first_event if first_event is not None else datetime.now(UTC)
+        if target <= DRAIN_BEGINNING:
+            target = DRAIN_BEGINNING + timedelta(microseconds=1)
     async with get_pool().acquire() as conn, conn.transaction():
-        await agent_service.cut_drain_windows(
+        if floor is not None:
+            await agent_service.advance_drain(conn, agent_id, None, {}, floor, {})
+        return await agent_service.cut_drain_windows(
             conn,
             agent_id,
             part_hours=settings.CURATOR_DRAIN_PART_HOURS,
             target=target,
             max_open=2 * settings.CURATOR_DRAIN_MAX_CONCURRENT_TURNS,
         )
+
+
+async def _plan_backlog_drain(agent: dict, *, now: datetime) -> dict | None:
+    """Seed a forward drain on a personal lane that is more than one window behind.
+
+    This is the trigger these lanes never had. The personal lane's only other seeder is the
+    planned branch of `_run_curator_locked`, whose gate is `full_history or already planned`,
+    and `full_history` is set in exactly one place in the codebase — the developer backfill
+    route (`routers/developer.py`). A lane nobody buttoned therefore kept its watermark and
+    asked no backlog question at all, however long it waited; `plan_descent`, the other
+    seeder, is reached only from `scoped_curation_service.run` and so serves the scoped lane.
+    Every scheduled personal dispatch reaches this function, which is what makes the beat's
+    own tick able to start a drain it did not order.
+
+    The door asks one measured question, the personal reading of `plan_descent`'s door: is
+    this lane's OLDEST UN-CURATED feed event at or below `now - CURATOR_DRAIN_PART_HOURS`?
+    No new knob: it borrows the window width the plan itself is cut at. Asking "is anything
+    older than one window" instead would be true forever — every curated row stays older
+    than one window — so the door reads un-curated material only, and the value it reads is
+    the same feed the curator would read, folder and all, through `oldest_un_read`.
+
+    A lane the door declines says so in the open, naming the instant it measured and the
+    threshold it failed: a lane that stays on the plain watermark path must be readable as
+    that decision rather than as a stall. Both answers carry the numbers a reader needs.
+
+    It asks nothing, and prints nothing, when the row already carries a drain pair or a
+    cursor (the drain that exists owns its own seams; this function would only re-seed it)
+    or when the lane is switched off, or when it has no watermark at all: a forward drain is
+    rooted AT the watermark, and a lane that never ran has none to root in — the first-day
+    tick and the developer backfill own that case, and their seeds start from
+    `DRAIN_BEGINNING`, which is the honest shape for a corpus nothing has read. Returns the
+    row as it stands after this call wrote, and None when it wrote nothing.
+    """
+    from ..config import settings
+    from ..services import agent_service, curation_service
+
+    agent_id = UUID(str(agent["id"]))
+    if agent["run_mode"] != "scheduled":
+        return None
+    if curation_service.drain_of(agent) is not None or (agent.get("drain_cursor") or {}):
+        return None
+    watermark = curation_service.position_of(agent)
+    if watermark.at is None:
+        logger.info(
+            "agent schedule: curator %s asked no backlog drain guard=no_watermark: a forward"
+            " drain is rooted at its own watermark and this lane has never written one",
+            agent_id,
+        )
+        return None
+    part_hours = settings.CURATOR_DRAIN_PART_HOURS
+    threshold = now - timedelta(hours=part_hours)
+    owner = UUID(str(agent["user_id"]))
+    oldest = await curation_service.oldest_un_read(
+        owner, agent["curator_wiki"], watermark, agent.get("curator_folder_id")
+    )
+    if oldest is None or oldest > threshold:
+        logger.info(
+            "agent schedule: curator %s left its backlog on the watermark"
+            " guard=backlog_within_window oldest=%s threshold=%s window_hours=%s",
+            agent_id,
+            oldest,
+            threshold,
+            part_hours,
+        )
+        return None
+    target = curation_service.drain_seam_target(watermark.at, part_hours, now)
+    cut = await _plan_new_drain(agent, floor=watermark.at, target=target)
+    logger.info(
+        "agent schedule: curator %s seeded a backlog drain floor=%s target=%s window_hours=%s"
+        " oldest=%s windows=%s: a forward drain reads from the watermark and commits per window",
+        agent_id,
+        watermark.at,
+        target,
+        part_hours,
+        oldest,
+        len(cut),
+    )
+    return await agent_service.get_agent_by_id(agent_id)
 
 
 async def _write_part_report_page(owner: UUID, part_id: str, report: str) -> None:
@@ -1595,9 +1724,18 @@ async def _queue_curator_catchup(
         # about it: the backlog being drained sits BEHIND that watermark by design, so a
         # gate watching the watermark would read a lane that just committed a pass as one
         # that got nowhere and stop the chain on the pass that needed the next one most.
-        progressed = (current["drain_through"], current.get("drain_cursor") or {}) != (
-            agent["drain_through"],
-            agent.get("drain_cursor") or {},
+        #
+        # What counts as that progress is the derived column moving or a slot's COMMITTED
+        # edge moving, and deliberately not the jsonb comparing unequal: `claim_drain_part`
+        # writes `claim_expires_at` into a slot of this same jsonb, so a whole-cursor compare
+        # cannot tell a claim from a commit and would re-arm the chain for a dispatch that
+        # committed nothing. `drain_newest_edge` reads slots' `through` only, and a serial
+        # pair has no slots at all — it answers None on both sides there, so the column alone
+        # decides and today's un-parted `_commit_personal_drain` behaviour is unchanged.
+        progressed = (
+            current["drain_through"] != agent["drain_through"]
+            or curation_service.drain_newest_edge(current.get("drain_cursor") or {})
+            != curation_service.drain_newest_edge(agent.get("drain_cursor") or {})
         ) and curation_service.drain_of(current) is not None
     else:
         through = current["curated_through"]
@@ -1920,6 +2058,27 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
     # `mark_curated`, whose monotone clamp would refuse a boundary read from behind the
     # watermark and log the drain's progress as a discarded run.
     drain = curation_service.drain_of(agent)
+    # The beat's tick is a scheduled personal dispatch too, so the same door decides here what
+    # it decided in `_run_curator_locked` — one question, two call sites. It hands the lane
+    # over rather than running: this body has no planned-drain branch, and `advance_drain`
+    # refuses an un-parted pass on a planned row outright, so a tick that seeded and then spent
+    # its own turn would be a guaranteed failure on the row it just seeded. `metered=False`
+    # because the beat already charged this tick in `_dispatch_due_agent` — the one `mark_run`
+    # this path may make per tick is the one that dispatched it — and `platform_initiated=True`
+    # because the beat is the trigger.
+    if agent["is_curator"] and workspace is None and drain is None:
+        seeded = await _plan_backlog_drain(agent, now=now)
+        if seeded is not None:
+            await _run_curator_locked(
+                seeded,
+                workspace,
+                full_history=False,
+                metered=False,
+                catchup_remaining=curator_catchup_pass_ceiling() - 1,
+                catchup=False,
+                platform_initiated=True,
+            )
+            return
     if drain is not None:
         agent = {
             **agent,
