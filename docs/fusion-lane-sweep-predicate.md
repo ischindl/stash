@@ -89,11 +89,20 @@ subject commits (the work never started, do not close it); and ahead > 0 with a 
 a **partial** delivery — the card must stay open, but its stated premises are now false and its next executor
 would re-implement what trunk already holds (measured on `STAS-475`: AC1 is `96b94c614`, AC2 to AC4 are nowhere).
 
-The third row of the state list above has current occupants: `.fusion/tasks/STAS-489/`, `STAS-490/` and `STAS-491/`
-are complete directories with no live row (`fn_task_show` replies `not found`; `STAS-486`, `STAS-496` and
-`STAS-498` resolve to `done` in the same read, which is the calibration that proves the absence is real). None of
-the three has a `fusion/*` lane, so conjunct 4 has no operand and a sweep has nothing to bundle and nothing to
-delete there — the record exists so the next sweep does not have to re-derive it.
+The state list above is read on two axes at once, and the three directories `.fusion/tasks/STAS-489/`,
+`STAS-490/` and `STAS-491/` are identical on one and split on the other. The first axis is the board: each is
+a complete directory with no live row — `fn_task_show` replies `not found` and `fn_task_list` prints no row,
+although all three `task.json` files still read `"column":"todo"` — and `STAS-486`, `STAS-496` and
+`STAS-498` resolve to `done` in the same read, which is the calibration that proves the absence is real. The
+second axis is the shape of the delivery, the only one the state list reads: counted with the subject
+expression above at trunk `2c654e3f2`, `STAS-489` scores 0 and is the third state — the work never started —
+while `STAS-490` scores 1 (`4585c2d24`) and `STAS-491` scores 2 (`24f33edc6`, `d66b943db`), so both are the
+second state, delivered. For those two the `still open` half of that state is carried by the first axis,
+which does not hold them: a card with no live row is neither closed nor re-opened by a sweep, so the record
+buys only that a later audit does not read their absence as outstanding work. None of the three has a
+`fusion/*` lane: the `git for-each-ref` census over `refs/heads/fusion` prints nothing for them, and
+`git rev-parse --verify refs/heads/fusion/stas-489` answers `fatal: Needed a single revision`,
+so conjunct 4 has no operand and a sweep has nothing to bundle and nothing to delete there.
 
 ## Before any deletion, and before any count is written down
 
