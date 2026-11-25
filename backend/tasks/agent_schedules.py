@@ -345,7 +345,7 @@ async def _run_turn(agent, stamp, workspace, read, draining: bool = False, windo
 
 
 async def _sample_personal_pass(
-    agent, window, wall: float, run_stamp: str, *, on_grant: bool = False
+    agent, window, priced_seconds: float | None, *, on_grant: bool = False
 ) -> None:
     """File what one personal pass cost, so the next grant is priced rather than seeded.
 
@@ -355,16 +355,22 @@ async def _sample_personal_pass(
     4 750-character grant on 2026-11-21 was that seed, over a pass that spent 778 s on
     1 735 characters. A grant that is never read back is not a price.
 
-    The two shapes of unfinished differ, and so do BOTH terms of the ratio they file:
+    A row prices the phase that consumed the read grant, on BOTH shapes of pass, and the
+    two shapes differ in their DENOMINATOR alone. The numerator is `priced_seconds`, the
+    span of the session the caller measured with
+    `sprite_agent_service.read_phase_seconds`: the digest session on a two-phase lane, and
+    on a lane whose `digest_provider` is NULL the run's one turn, which IS the read there —
+    the wiki writer is a separable phase only where a digest session exists, so a row that
+    subtracted it on the single-phase lane would price a phase that never happened. The
+    writer's session is never the numerator on either shape: the grant is sized off
+    `wall - PERSONAL_WRITE_RESERVE_SECONDS`, so a wall-shaped numerator charged the read
+    with the seconds the grant refuses to buy. What differs by shape:
 
-    * a pass that committed files its OWN characters over the run's own wall — the same
-      number `_log_personal_pass` prints, so the meter line and the row cannot disagree.
-      Its wall includes the wiki writer, which the grant it teaches does not pay for; that
-      mixed unit is the residue the operator directed be left, and pricing the writer is
-      STAS-497's job, not this row's;
+    * a pass that committed files those seconds over its OWN characters — the same number
+      `_log_personal_pass` prints as `priced_seconds=`, so the meter line and the row cannot
+      disagree;
     * a pass the wall cut committed nothing and knows only what it was handed, so it files
-      the GRANT over the seconds its own reading spent, read back out of the events that
-      phase wrote (`sprite_agent_service.read_phase_seconds`).
+      them over the GRANT it was handed.
 
     Neither sample is ever ignored: `price` answers the most expensive row in its window and
     seeds only while that window is empty, so a filed rate IS the price whenever it is the
@@ -384,48 +390,65 @@ async def _sample_personal_pass(
     row prices the scoped lane's passes as well, and `price` being a max moves both lanes
     together.
     """
-    from ..services import curator_calibration, sprite_agent_service
+    from ..services import curator_calibration
 
     characters = window.budget if on_grant else window.characters
     if characters <= 0:
         logger.warning(
-            "agent schedule: personal curator %s spent %.1fs on a grant of %s characters "
-            "and left the calibration untaught",
+            "agent schedule: personal curator %s was handed a grant of %s characters and "
+            "left the calibration untaught",
             agent["id"],
-            wall,
             characters,
         )
         return
-    seconds = wall
-    if on_grant:
-        seconds = await sprite_agent_service.read_phase_seconds(agent, run_stamp)
-        if seconds is None or seconds <= 0:
-            logger.warning(
-                "agent schedule: personal curator %s hit its ceiling with no reading-phase"
-                " events to price and left the calibration untaught",
-                agent["id"],
-            )
-            return
+    if priced_seconds is None or priced_seconds <= 0:
+        logger.warning(
+            "agent schedule: personal curator %s wrote no reading-phase events to price "
+            "and left the calibration untaught",
+            agent["id"],
+        )
+        return
     await curator_calibration.observe(
-        curator_calibration.key_from_configuration(agent), characters, seconds
+        curator_calibration.key_from_configuration(agent), characters, priced_seconds
     )
 
 
-def _log_personal_pass(agent_id, through, window) -> None:
-    """The one line that says what a personal pass actually read and where it left off.
+async def _file_personal_cut(agent, window, run_stamp: str) -> None:
+    """Measure the reading phase a cut run was left with, then file what it learned.
+
+    A function of its own because one of its two callers cannot await it where it stands:
+    see the shield comment in `_run_curator_locked`. It is the ONLY place the cut shape
+    learns its seconds, so the meter and the row of a finishing pass and this row of a cut
+    one all read the same one measurement.
+    """
+    from ..services import sprite_agent_service
+
+    seconds = await sprite_agent_service.read_phase_seconds(agent, run_stamp)
+    await _sample_personal_pass(agent, window, seconds, on_grant=True)
+
+
+def _log_personal_pass(agent_id, through, window, priced_seconds) -> None:
+    """The one line that says what a personal pass actually read and what it cost.
 
     The personal lane's body writes no INFO record of its own, so until now a run that
     committed 900 characters and a run that committed none were told apart only by the
     watermark row. `characters` is the batch's own size, never the budget it was priced
     at: the two disagree whenever the feed ends mid-window, and a meter that printed the
     budget would report work that was never done.
+
+    `priced_seconds` IS the seconds the calibration row files for this pass, printed through
+    `%s` so a pass whose reading phase never spoke shows `None` rather than a substitute.
+    It is the row's own number and nothing else's: the bracket line's `wall=` stays the
+    whole run, which is a different quantity and the reason this field had to be named.
     """
     logger.info(
-        "agent schedule: personal curator %s committed through=%s characters=%s budget=%s",
+        "agent schedule: personal curator %s committed through=%s characters=%s budget=%s"
+        " priced_seconds=%s",
         agent_id,
         through.at,
         window.characters,
         window.budget,
+        priced_seconds,
     )
 
 
@@ -637,10 +660,10 @@ async def _run_curator_locked(
         full_history,
         metered,
     )
-    # Started before the `try`, because the failure branch below prices the run too and
-    # must not reach for a name a raise could have left unbound. The run stamp is hoisted
-    # for the same reason: the cut branch prices the reading phase of THIS run, and it
-    # names that phase by the stamp the run was dispatched under.
+    # Started before the `try`, because the bracket's `wall=` is the whole turn and a
+    # raise must not reach for a name it leaves unbound. The run stamp is hoisted for the
+    # cut branch's sake: it prices the reading phase of THIS run, and it names that phase
+    # by the stamp the run was dispatched under.
     started = time.monotonic()
     # Seconds-resolution stamp so a manual run never shares a session with
     # the beat's minute-stamped run.
@@ -677,7 +700,11 @@ async def _run_curator_locked(
             else:
                 await agent_service.mark_curated(agent_id, read, through)
                 if window is not None:
-                    _log_personal_pass(agent_id, through, window)
+                    # Measured once, here, and handed to both consumers: the meter line
+                    # prints this very float and the calibration row files it. A second
+                    # call would be a second meter, and the two could disagree.
+                    read_seconds = await sprite_agent_service.read_phase_seconds(agent, stamp)
+                    _log_personal_pass(agent_id, through, window, read_seconds)
         await agent_service.mark_run_succeeded(agent_id)
         wall = time.monotonic() - started
         logger.info(
@@ -689,7 +716,7 @@ async def _run_curator_locked(
         # Filed last, after the watermark and the outcome row are durable: a sample write
         # that failed must not strand a pass whose pages are already written.
         if window is not None:
-            await _sample_personal_pass(agent, window, wall, stamp)
+            await _sample_personal_pass(agent, window, read_seconds)
     except Exception as e:
         if workspace is not None and isinstance(e, sprite_agent_service.TurnInProgress):
             await _skip_busy_curator(agent_id, metered=metered)
@@ -699,14 +726,13 @@ async def _run_curator_locked(
             if window is not None and not e.by_user:
                 # Shielded, because this branch re-raises: an awaited write on a task the
                 # wall is abandoning would never reach the pool, and the cut is exactly
-                # the outcome whose price has to reach the next grant. A run a human
-                # stopped files nothing — its seconds went into a feed it abandoned — but
-                # it still reports `failed` and the catch-up below still runs.
-                await asyncio.shield(
-                    _sample_personal_pass(
-                        agent, window, time.monotonic() - started, stamp, on_grant=True
-                    )
-                )
+                # the outcome whose price has to reach the next grant. The shield covers
+                # the measurement as well as the write, so it wraps both in one helper
+                # rather than shielding one awaited call and then awaiting the next.
+                # A run a human stopped files nothing — its seconds went into a feed it
+                # abandoned — but it still reports `failed` and the catch-up below still
+                # runs.
+                await asyncio.shield(_file_personal_cut(agent, window, stamp))
             # The run's own ceiling ended it, not a broken curator. On the scoped lane
             # each pass it finished is checkpointed and durable, so the unread tail goes
             # to the next catch-up pass while the chain has bound left. On the personal
@@ -1907,9 +1933,6 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
     # its first checkpoint, and reports `failed` nightly while the watermark holds.
     personal_turn = agent["is_curator"] and workspace is None and drain is None
     window = await curation_service.personal_window(agent, now) if personal_turn else None
-    # Named before the `try`: the failure branch below prices the run too, and a raise
-    # could leave a name it reaches for unbound.
-    turn_started = time.monotonic()
     try:
         await _run_turn(agent, stamp, workspace, read, drain is not None, window)
         if agent["is_curator"] and workspace is None:
@@ -1945,12 +1968,16 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
             elif personal_turn:
                 await agent_service.mark_curated(agent_id, read, through)
                 if window is not None:
-                    _log_personal_pass(agent_id, through, window)
+                    # The one measurement of this run's reading phase, handed to the meter
+                    # and to the row alike — the beat's sibling of the manual dispatch's
+                    # pair, so neither body holds a number the other does not print.
+                    read_seconds = await sprite_agent_service.read_phase_seconds(agent, stamp)
+                    _log_personal_pass(agent_id, through, window, read_seconds)
         await agent_service.mark_run_succeeded(agent_id)
         # Filed after the watermark and the outcome row are durable, never before: a
         # sample write that failed must not strand a pass whose pages are already written.
         if window is not None:
-            await _sample_personal_pass(agent, window, time.monotonic() - turn_started, stamp)
+            await _sample_personal_pass(agent, window, read_seconds)
     except Exception as e:
         if workspace is not None and isinstance(e, sprite_agent_service.TurnInProgress):
             await _skip_busy_curator(agent_id, metered=metered)
@@ -1970,9 +1997,7 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
             # A turn the operator stopped is not that run: it reports `failed` and alerts
             # exactly as it did, and its seconds went into a feed it abandoned, so it
             # teaches nothing.
-            await _sample_personal_pass(
-                agent, window, time.monotonic() - turn_started, stamp, on_grant=True
-            )
+            await _file_personal_cut(agent, window, stamp)
         email = await get_pool().fetchval("SELECT email FROM users WHERE id = $1", user_id)
         # Asked before the call, never caught after it: a mode that sends no
         # operational alerts makes send_alert raise, and a raise here would

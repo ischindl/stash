@@ -555,13 +555,28 @@ the pass measured), `priced_seconds_per_character=` (what it was charged) and `p
 Both of those moments now exist on the PERSONAL lane too (`_sample_personal_pass`,
 `backend/tasks/agent_schedules.py`), which had no sample at all until STAS-499 and therefore priced
 every founder grant off `SEED_SECONDS_PER_CHARACTER`. Read its rows by their own unit, because it is
-not the scoped lane's: one personal turn is two model phases inside one wall, so a COMMITTED row
-carries `(digest + writer) seconds over digest characters`, while `personal_budget_of` subtracts
-`PERSONAL_WRITE_RESERVE_SECONDS` (270) from the wall BEFORE dividing by that same rate — the writer's
-share is charged twice, and that row is systematically dearer per character than a digest-only
-measurement (the founder pass's 778,2 s over 1 735 characters is 0,4485 s/char, 3,7 times its 0,12
-seed, and the next grant there is `int(570 / 0,4485)` = 1 270 characters, not 4 750). The key is
-`key_from_configuration(agent)`, which is the scoped lane's `route_class:curator_wiki` as well: one
+not the scoped lane's: a personal row — committed or cut — prices the phase that CONSUMED the read
+grant, and its numerator is one measurement on both shapes,
+`sprite_agent_service.read_phase_seconds`: the digest session's span on a lane that has a digest
+model, and on a lane whose `agents.digest_provider` is NULL the run session's own span, because that
+lane's one turn IS the read and a row that subtracted a writer there would price a phase that never
+happened. Only the denominator differs by shape: a committed row files those seconds over the
+characters it committed, a cut row over the grant it was handed and committed none of. The wiki
+writer's session is never the numerator on either shape, because the grant is sized off
+`wall - PERSONAL_WRITE_RESERVE_SECONDS` (270) — `personal_budget_of` subtracts that share BEFORE
+dividing by the priced rate — so a wall-shaped numerator charged the read with the seconds the grant
+refuses to buy, and since `price` answers a maximum, one such row priced the whole lane. Migration
+0277 discards every row taken before that unit existed, because `curator_pass_samples` stores
+arithmetic only — no session, no lane, no run stamp — so nothing in the table can tell a mixed-unit
+row from an honest one, and one survivor holds its window dear until twelve honest passes age it out.
+The founder lane's own honest readings sit at 0,0585–0,1107 s per character, and at 0,0933 its 870 s
+wall buys `int(570 / 0,0933)` = 6 109 characters where a mixed row's 0,2086 bought it 2 732; under
+0,06958 the wall would buy past `MAX_PASS_INPUT_CHARS` and the clamp now names itself in the log
+rather than returning 8 192 silently. `_log_personal_pass` prints `priced_seconds=` — the very float
+the row files — beside `characters=` and `budget=`, so a row is checkable from the worker log with no
+query, and the bracket line's `wall=` (the whole run, writer included) is deliberately NOT that
+number's twin. The key is `key_from_configuration(agent)`, which is the scoped lane's
+`route_class:curator_wiki` as well: one
 bucket, so `price`'s max means a personal row prices the scoped lane's passes too, both lanes moving
 together. And the cut's sample is a price of the READ, not a lower bound: STAS-500 gave it the
 reading phase's own seconds (recovered from the events that phase wrote, the run's close excluded by
@@ -571,15 +586,21 @@ cut run whose reading session wrote no events files nothing and says so once. No
 ignorable: `price` answers the maximum of its window and seeds only while the window is empty, so any
 filed rate — a bound included — IS the price whenever it is the dearest row in that window, and there
 it can sit above the seed and shrink a later grant; only a dearer measured row already in the window
-outprices it. The row
-this card refuses is the dear-by-absence one: `RunCeilingExceeded` now carries `by_user`, so a turn a
+outprices it. The row this card refuses is the dear-by-absence one: `RunCeilingExceeded` now carries
+`by_user`, so a turn a
 human stopped files NOTHING on either personal body — five stopped seconds over a 2 700-character
 grant would otherwise have taught 0,0011 s/char, and as the max of a window that single row would hand
 the next pass `MAX_PASS_INPUT_CHARS`. `test_a_turn_a_human_stopped_teaches_the_price_nothing`,
 `test_the_manual_dispatch_files_the_row_its_own_two_lines_print`,
 `test_the_manual_cut_files_its_bound_before_the_next_pass_is_priced` and
 `test_a_personal_pass_that_read_nothing_leaves_the_calibration_untaught` in
-`backend/tests/test_curator_personal_slice.py` are those four claims, one each.
+`backend/tests/test_curator_personal_slice.py` are those four claims, one each. What STAS-513 adds to
+that set is the numerator itself:
+`test_a_committed_two_phase_pass_never_prices_its_writer` files the digest's 45 s while the writer's
+session spans 900 s on the same run, and
+`test_a_committed_personal_pass_teaches_the_price_it_paid` files the seeded 120 s span of a
+single-phase lane's own turn rather than the run's elapsed wall — a numerator that reached for the
+writer or for the wall cannot answer either assertion.
 
 `CURATOR_CATCHUP_PASSES` (`backend/config.py`, default 8) is a CADENCE bound and never was the
 entitlement guard: `_chain_permitted` is what refuses a free lane's next paid pass, and the chain

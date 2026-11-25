@@ -109,6 +109,9 @@ def input_budget(
 
     The invariant, for every wall this answers: `grant x rate <= wall - R`, where
     `R = agent_service.RUN_COMMIT_RESERVE_SECONDS`, and `grant <= MAX_PASS_INPUT_CHARS`.
+    When that second bound is the one that binds, the clamp says so on one INFO line naming
+    both numbers, because a grant that reads as the wall's own affordance is a grant whose
+    ceiling nobody can see.
     The commit is priced INSIDE the slice rather than at a call site, because it is a
     fact about the pass and the two callers must not each hold their own copy of it. A
     wall that cannot buy the cheapest slice plus the commit raises rather than granting
@@ -137,6 +140,20 @@ def input_budget(
             f"reach {gate:.1f}s to pay for both, so raise the curator's run ceiling"
         )
     grant = int((wall_seconds - reserve) / seconds_per_character)
+    if grant > MAX_PASS_INPUT_CHARS:
+        # Named out loud, because the number an operator reads off this line is the one
+        # that stopped the grant: below the ceiling the wall binds, and above it nothing
+        # but this constant does. Silent, the two look like the same arithmetic.
+        logger.info(
+            "curator grant clamped: the ceiling bound this pass, not its wall: wall=%ss at "
+            "the priced %ss per character would buy %s characters, above the "
+            "MAX_PASS_INPUT_CHARS ceiling of %s, so the pass is handed %s",
+            wall_seconds,
+            seconds_per_character,
+            grant,
+            MAX_PASS_INPUT_CHARS,
+            MAX_PASS_INPUT_CHARS,
+        )
     return max(min(grant, MAX_PASS_INPUT_CHARS), minimum)
 
 

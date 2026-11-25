@@ -209,12 +209,21 @@ Before starting:
   tops out at 1,470 s, and the highest ceiling the product will actually accept is **1,499** — a
   ceiling of 1,500 or more is refused where it is written, because the worker would kill such a run
   before it could record the failure or refund its credit. The measured pair on the founder's
-  personal lane is therefore ceiling 1,499 → wall **1,469 s** → grant **3,658 characters**, which
-  leaves the wiki-writing phase 1,427 s against the more than 887 s it was measured needing before
-  this card wrote anything down about it. The read phase is not what needs the room: the same lane's
+  personal lane is therefore ceiling 1,499 → wall **1,469 s**, which leaves the wiki-writing phase
+  1,427 s against the more than 887 s it was measured needing before any of this was written down.
+  What the same wall grants is a separate question and it is answered by the rate in the lane's
+  window, not by the ceiling: at the 0,3195 s per character migration 0277 purges (the dearest
+  mixed-unit row, wiki writer's seconds included) it bought **3,658 characters**, while at any of
+  the lane's own honest readings (0,0585–0,1107 s per character) the wall asks for more than a pass
+  may carry and the grant is the declared ceiling, **8,192** — the one case where the clamp logs,
+  because there the ceiling bound the pass and the wall did not. The write share comes off the wall
+  before either number: `_personal_price_of` prices 1,199 s of the 1,469 and leaves the writer its
+  measured 270 s. The read phase is not what needs the room: the same lane's
   digest phases answered in 33 to 57 s while their feeds were priced at up to 1,278 s. Nor is the
-  ceiling what makes today's feed readable at all: its leading instant is 4,000 characters, over
-  even the 3,658-character grant, which is what the skip below is for.
+  ceiling what makes today's feed readable at all: its leading instant is 4,000 characters, over the
+  3,658-character grant the poisoned rate was handing the lane — though no longer over an honest
+  one, which is exactly why purging that row moves which instants get skipped — so the skip below
+  is what that feed meets either way.
 - A personal pass can now be handed a window that opens *after* its watermark, and the material it
   leaves behind is printed. When the leading timestamp group of a feed is by itself bigger than the
   grant the pass' wall pays for — the founder lane was being handed 4,000 characters against a
@@ -344,12 +353,15 @@ Before starting:
   without dialing the model. The personal lane prints three lines, and only one of
   them is its calibration row's twin:
 
-  * `agent schedule: personal curator <id> committed through=… characters=… budget=…` is
-    the committed pass, and its `characters=` IS the characters the calibration row filed.
-    The row's seconds are the `wall=` of that same run's bracket line, `agent schedule:
-    curator <id> turn finished lane=personal wall=…` — one reading of the clock feeds both,
-    so a row can be checked against the log without a database query. Its unit is the whole
-    turn's seconds over the digest's characters, which `docs/testing.md` states in full.
+  * `agent schedule: personal curator <id> committed through=… characters=… budget=…
+    priced_seconds=…` is the committed pass, and its `characters=` and `priced_seconds=` ARE
+    the characters and the seconds the calibration row filed — the same measurement, printed
+    and filed by one call, so a row can be checked against the log without a database query.
+    `priced_seconds=` is deliberately NOT the bracket line's `wall=` (`agent schedule:
+    curator <id> turn finished lane=personal wall=…`): the wall is the whole run, wiki writer
+    included, and the grant prices only the phase that consumed it. The unit of a personal row
+    — committed or cut — is the read phase's seconds over the characters that read bought,
+    which `docs/testing.md` states in full.
   * a pass the wall cut commits nothing, so it prints no `characters=` at all: from inside
     its own failure branch it files the GRANT over the seconds its own reading phase spent
     — a price of the read, which can raise a later grant to the 8 192-character ceiling

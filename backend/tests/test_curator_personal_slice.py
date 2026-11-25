@@ -651,25 +651,43 @@ async def _dispatch_once(
 async def test_a_committed_personal_pass_teaches_the_price_it_paid(
     client, _db_pool, sprite_exec, monkeypatch
 ):
-    """A finished personal pass files its OWN characters, so the next grant is measured.
+    """A finished personal pass files the read phase's seconds over its OWN characters.
 
     Before this the call existed only on the scoped lane, `curator_pass_samples` held
     zero rows on the founder stack, and `personal_budget_of` answered from the seed for
     every personal run ever run - a price no pass could correct. The row must carry what
     the pass read (2 000), never the grant it was cut from (2 700): a meter that files
     the grant would teach the route that 2 700 characters cost what 2 000 of them did.
+
+    The seconds are the reading phase's own 120 s span, which the seeded events name, and
+    not the run's elapsed wall: the wall of this run is milliseconds, and on a real lane it
+    carries the wiki writer too, which the grant this row teaches refuses to buy. This lane
+    has no digest, so its one turn IS the read and that turn's span is what is priced -
+    a row that subtracted a writer here would price a phase that never happened.
     """
+    from backend.services import sprite_agent_service
     from backend.services.curator_calibration import price as read_price
+
+    async def seed_read_phase(agent, stamp):
+        await _phase_rows(
+            _db_pool,
+            agent,
+            sprite_agent_service.scheduled_session_ids(agent, stamp)[0],
+            datetime.now(UTC) - timedelta(hours=1),
+            (("user_message", 0.0), ("assistant_message", 120.0)),
+        )
 
     async def finish(_kwargs):
         return "curated"
 
-    _curator_id, key, _seen, _stamps = await _tick_once(client, _db_pool, monkeypatch, finish)
+    _curator_id, key, _seen, _stamps = await _tick_once(
+        client, _db_pool, monkeypatch, finish, seed=seed_read_phase
+    )
 
     rows = await _samples(_db_pool, key)
     assert len(rows) == 1
     assert rows[0]["characters"] == 2000
-    assert rows[0]["seconds"] > 0
+    assert rows[0]["seconds"] == 120.0, "the reading phase's span, not the run's wall"
     rate, source = await read_price(key)
     assert source == "measured", "the pass taught the route, and a later grant reads it"
     assert rate == rows[0]["seconds"] / 2000
@@ -850,7 +868,7 @@ async def test_a_turn_a_human_stopped_teaches_the_price_nothing(
 async def test_the_manual_dispatch_files_the_row_its_own_two_lines_print(
     client, _db_pool, sprite_exec, monkeypatch, caplog
 ):
-    """On the manual path one reading of the clock feeds both the log line and the row.
+    """On the manual path one measurement feeds both the meter line and the row.
 
     The dispatcher is the body that prints the committed meter AND the bracket's `wall=`,
     so it is the one place a reader can check a row against the worker log. Both numbers
@@ -858,16 +876,32 @@ async def test_the_manual_dispatch_files_the_row_its_own_two_lines_print(
     they cannot disagree - a second copy of either figure in this test would prove
     nothing. The landed calibration tests drove the beat's tick only, so this row was
     wired without a witness.
+
+    The number the row is the twin of is the meter's `priced_seconds=`, and deliberately
+    NOT the bracket's `wall=`: the wall is the whole run, wiki writer included, which is
+    the mixed unit this card took out of the price. The two are asserted unequal here so a
+    regression that re-imports the wall cannot pass quietly.
     """
     import logging
     import re
+
+    from backend.services import sprite_agent_service
+
+    async def seed_read_phase(agent, stamp):
+        await _phase_rows(
+            _db_pool,
+            agent,
+            sprite_agent_service.scheduled_session_ids(agent, stamp)[0],
+            datetime.now(UTC) - timedelta(hours=1),
+            (("user_message", 0.0), ("assistant_message", 90.0)),
+        )
 
     async def finish():
         return "curated"
 
     with caplog.at_level(logging.INFO, logger="backend.tasks.agent_schedules"):
         _curator_id, key, _stamps = await _dispatch_once(
-            client, _db_pool, monkeypatch, finish, [1000] * 4
+            client, _db_pool, monkeypatch, finish, [1000] * 4, seed=seed_read_phase
         )
 
     meters = [
@@ -885,12 +919,14 @@ async def test_the_manual_dispatch_files_the_row_its_own_two_lines_print(
     assert rows[0]["characters"] == int(re.search(r"characters=(\d+)", meters[0]).group(1)), (
         "the row's characters ARE the meter's"
     )
-    # The bracket line prints its wall through `%.1f`, so the printed text is the rounded
-    # twin of the row's float. Compared at the printing's own precision -- the one the two
-    # consumers share -- rather than against a half-open bound that could flake on an
-    # exact half-tenth of a second.
+    # The meter prints the row's own float through `%s`, so the printed text and the stored
+    # value are the same reading of the same measurement. The bracket's wall is measured in
+    # the same log and is a different quantity: this fake turn sleeps a twentieth of a
+    # second, so a row that printed 90 s is the phase and cannot be the wall.
+    printed_seconds = re.search(r"priced_seconds=(\S+)", meters[0]).group(1)
+    assert float(printed_seconds) == rows[0]["seconds"], "one reading, printed twice"
     printed_wall = re.search(r"wall=([0-9.]+)s", brackets[0]).group(1)
-    assert f"{rows[0]['seconds']:.1f}" == printed_wall, "one reading, printed twice"
+    assert float(printed_wall) != rows[0]["seconds"], "the wall is the run, not the price"
 
 
 @pytest.mark.asyncio
@@ -1041,6 +1077,53 @@ async def test_a_two_phase_cut_run_never_prices_its_writer(
     rows = await _samples(_db_pool, key)
     assert len(rows) == 1
     assert rows[0]["characters"] == 2700
+    assert rows[0]["seconds"] == 45.0, "the digest's own span, never the writer's twenty times it"
+
+
+@pytest.mark.asyncio
+async def test_a_committed_two_phase_pass_never_prices_its_writer(
+    client, _db_pool, sprite_exec, monkeypatch
+):
+    """On a lane with a digest model, a pass that FINISHES prices the digest and nothing else.
+
+    The mirror of `test_a_two_phase_cut_run_never_prices_its_writer` for the shape that used
+    to file its wall: the digest session spans 45 s here and the session the wiki writer
+    speaks through spans 900 s, twenty times as much, and the pass commits its whole 2 000
+    characters instead of getting cut. A numerator that reached for the writer's session, or
+    for the run's elapsed wall, cannot produce 45.0 over 2 000 characters - and the wall of
+    this run is milliseconds, so it cannot produce 45.0 either.
+    """
+    from backend.services import sprite_agent_service
+
+    async def seed_both_phases(agent, stamp):
+        digest_session, run_session = sprite_agent_service.scheduled_session_ids(agent, stamp)
+        assert digest_session != run_session, "a digest lane names its reading phase apart"
+        start = datetime.now(UTC) - timedelta(hours=1)
+        await _phase_rows(
+            _db_pool,
+            agent,
+            digest_session,
+            start,
+            (("user_message", 0.0), ("assistant_message", 45.0)),
+        )
+        await _phase_rows(
+            _db_pool,
+            agent,
+            run_session,
+            start,
+            (("user_message", 0.0), ("assistant_message", 900.0)),
+        )
+
+    async def finish(_kwargs):
+        return "curated"
+
+    _curator_id, key, _seen, _stamps = await _tick_once(
+        client, _db_pool, monkeypatch, finish, seed=seed_both_phases, digest_provider="local"
+    )
+
+    rows = await _samples(_db_pool, key)
+    assert len(rows) == 1
+    assert rows[0]["characters"] == 2000, "what the pass read, not the 2 700 it was handed"
     assert rows[0]["seconds"] == 45.0, "the digest's own span, never the writer's twenty times it"
 
 

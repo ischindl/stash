@@ -118,6 +118,70 @@ def test_a_cheap_measured_route_cannot_grant_an_unbounded_pass():
     assert curation.input_budget(570, 0.12) < curation.MAX_PASS_INPUT_CHARS
 
 
+def test_a_clamped_grant_names_the_ceiling_that_bound_it(caplog):
+    """A grant the ceiling stopped says so, because the wall did not.
+
+    Below `MAX_PASS_INPUT_CHARS` the wall is what bounds a grant and the number speaks for
+    itself. Above it, the grant is the constant and the wall is a lie about affordability:
+    an operator reading `would buy 9 743` off a `handed 8 192` needs to know which of the
+    two bound the pass, and a silent `min()` prints neither.
+    """
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="backend.services.scoped_curation_service"):
+        granted = curation.input_budget(600, 0.0585, floor_chars=384)
+
+    assert granted == curation.MAX_PASS_INPUT_CHARS
+    clamp_lines = [r for r in caplog.records if "curator grant clamped" in r.getMessage()]
+    assert len(clamp_lines) == 1, "the clamp speaks exactly once per pass it clamps"
+    message = clamp_lines[0].getMessage()
+    # The number the wall WOULD have bought sits beside the ceiling that refused it, so the
+    # line names both bounds and the reader can tell which one bit.
+    assert "9743" in message, "the unclamped figure the ceiling replaced"
+    assert "8192" in message
+    assert "wall=600" in message
+    # A grant the wall bounds stays silent: one log line per clamped pass is only truthful
+    # if an unclamped pass prints none.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="backend.services.scoped_curation_service"):
+        curation.input_budget(600, 0.12, floor_chars=384)
+    assert not [r for r in caplog.records if "curator grant clamped" in r.getMessage()]
+
+
+def test_the_founders_honest_rates_buy_their_own_grant_ladder():
+    """AC3 as arithmetic: the rates the founder lane measured for ITSELF are what its grant
+    is priced at, so the ladder survives a founder box that is switched off.
+
+    Every rate here is a real `curator_pass_samples` reading, and the wall is the founder's
+    own: a 900 s ceiling gives an 870 s run wall, of which `_personal_price_of` pays the
+    270 s write share and `input_budget` the 30 s commit, leaving the 600 s this calls with.
+
+    The two poisoned rows (0,1958 and 0,3195 s per character, both filed as `seconds = 930.0`
+    over a fraction of the wall's characters) are what a mixed-unit numerator produced: at
+    the worst of them the same wall buys 2 732 characters, a fifth of what the digest's own
+    measured readings say it should. The 0,12 seed is dearer than every honest row, which is
+    why the purge's one-pass cost is a smaller grant and never a runaway one.
+    """
+    from backend.services.curation_service import PERSONAL_MINIMUM_GROUP_CHARS
+
+    wall = 600  # 870 s run wall - 270 s write share, the personal lane's own arithmetic
+    priced = curation.input_budget
+    honest = {
+        0.0933: 6_109,  # id 59, 2026-11-23
+        0.1107: 5_149,  # id 53, 2026-11-23
+        0.0585: 8_192,  # id 50, clamped from the 9 743 this wall would otherwise buy
+    }
+    for rate, expected in honest.items():
+        assert priced(wall, rate, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS) == expected, (
+            f"the founder's own {rate}s per character must buy {expected} characters"
+        )
+
+    # The poisoned rate this card removes from the window, and the seed that replaces it
+    # for exactly one pass: both are dearer than the honest band, and the ladder shows it.
+    assert priced(wall, 0.2086, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS) == 2_732
+    assert priced(wall, 0.12, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS) == 4_750
+
+
 def test_a_wall_that_cannot_pay_for_a_commit_refuses_naming_the_rate():
     with pytest.raises(ValueError, match="cannot buy the cheapest pass") as refused:
         curation.input_budget(100, 0.12)
