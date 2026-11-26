@@ -394,6 +394,36 @@ async def _sprites_exec_stream(
 # only at creation, so it cannot be re-read from the row later.
 _LOCAL_KEYS: dict[UUID, str] = {}
 
+# Our own unauthenticated health route: the cheapest request that answers only
+# when this address really is the API the harness must dial.
+LOCAL_STASH_HEALTH_PATH = "/health"
+LOCAL_API_PROBE_TIMEOUT_S = 5.0
+
+
+async def _local_stash_api_is_reachable(base_url: str | None) -> tuple[bool, str]:
+    """Dial the handover address once and report what it answered, in words.
+
+    The detail is returned rather than raised because the caller composes it into
+    one message the curator row can show: a lane that dies here is unattended,
+    and `last_run_error` is the only console it has.
+    """
+    if not base_url:
+        return False, "no value is set - LOCAL_STASH_API_URL has no default"
+    try:
+        async with httpx.AsyncClient(
+            timeout=LOCAL_API_PROBE_TIMEOUT_S, follow_redirects=False
+        ) as http:
+            response = await http.get(base_url.rstrip("/") + LOCAL_STASH_HEALTH_PATH)
+    except httpx.TimeoutException:
+        return False, f"timed out after {LOCAL_API_PROBE_TIMEOUT_S:g}s"
+    except httpx.HTTPError as e:
+        return False, f"connection failed: {e}"
+    # A redirect and a 404 are the same defect as a refused socket: the address
+    # is not this API, so the CLI inside the turn could not read a feed from it.
+    if 200 <= response.status_code < 300:
+        return True, f"HTTP {response.status_code}"
+    return False, f"answered HTTP {response.status_code}"
+
 
 async def local_agent_env(user_id: UUID) -> dict[str, str]:
     """Stash credentials for an agent turn running in local exec mode.
@@ -408,9 +438,21 @@ async def local_agent_env(user_id: UUID) -> dict[str, str]:
     Both variables override the config file in the CLI, so the developer's
     ~/.stash is untouched and their local Claude login — which local mode
     deliberately relies on — still resolves.
+
+    The address is proven reachable before a turn is handed it, so a lane whose
+    address is absent or aimed at another service dies naming the setting instead
+    of spending a turn and writing nothing.
     """
     if settings.AGENT_EXEC_MODE != "local":
         return {}
+    reachable, detail = await _local_stash_api_is_reachable(settings.LOCAL_STASH_API_URL)
+    if not reachable:
+        tried = repr(settings.LOCAL_STASH_API_URL) if settings.LOCAL_STASH_API_URL else "is not set"
+        raise RuntimeError(
+            f"Agent turn refused: LOCAL_STASH_API_URL {tried}; {detail}. On a compose"
+            " install every lane that execs a turn sets"
+            " LOCAL_STASH_API_URL=http://backend:3456."
+        )
     key = _LOCAL_KEYS.get(user_id)
     if key is None:
         from ..auth import create_api_key

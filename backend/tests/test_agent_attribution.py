@@ -352,6 +352,16 @@ async def test_a_pinned_provider_turn_carries_the_same_identity(
 
     monkeypatch.setattr(settings, "AGENT_EXEC_MODE", "local")
     monkeypatch.setattr(settings, "INTEGRATIONS_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    # This test's subject is the identity on the wire, not the dial: the handover
+    # now refuses a turn whose address it cannot prove reachable (pinned for real
+    # in test_local_exec_agent_env.py), so the reachability fact is stated here and
+    # the address is supplied the way a compose lane supplies it.
+    monkeypatch.setattr(settings, "LOCAL_STASH_API_URL", "http://backend:3456")
+
+    async def _reachable(base_url):
+        return True, "HTTP 200"
+
+    monkeypatch.setattr(sprite_service, "_local_stash_api_is_reachable", _reachable)
     captured: list[dict] = []
     await _capturing_exec(monkeypatch, captured)
 

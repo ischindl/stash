@@ -324,6 +324,20 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Fixed
 
+- A personal wiki curator on a compose install read its feed, spent its pass and wrote
+  nothing, and its row looked exactly like a lane with nothing left to curate. The cause was
+  one setting's fallback: `LOCAL_STASH_API_URL` — the address the backend hands the harness
+  as `STASH_URL`, which is where the `stash` CLI inside the turn calls this API back —
+  defaulted to `http://localhost:PORT`, and inside a worker container `localhost` is that
+  worker, which serves no API: every read the curator made was connection-refused. The
+  setting now has no address of its own. `docker-compose.prod.yml` names
+  `http://backend:3456` on `worker`, `heavy-worker` and `sync-worker` (already shipped) and
+  now on `backend` too, because a Telegram or Slack agent turn execs in that process; the
+  handover proves the address answers its own `/health` before it mints a key for the turn,
+  and refuses otherwise, so an absent or unreachable address lands in that curator's
+  `last_run_error` naming the setting and what it observed instead of quietly writing zero
+  pages. Act on it in that order: on compose there is nothing to set; a backend run outside
+  compose must supply the value, and a dev laptop's own value is `http://localhost:3456`.
 - A personal wiki curator that fell more than one window behind now starts draining instead of
   waiting forever for a button nobody is going to press. Four of the founder's own wiki lanes had
   been doing this for weeks: each one's backlog measured between 106 thousand and 41.7 million
@@ -901,8 +915,10 @@ everything before it is captured in git history (`git log`), not here.
   (`ferganalabs.com`, `joinstash.ai`).
 - Curators and agents now work in containerized local-exec deployments: the
   backend image ships the `stash` CLI the harness shells out to, and
-  `LOCAL_STASH_API_URL` points the CLI's callbacks at the backend service
-  (the localhost default still covers the dev-laptop case).
+  `LOCAL_STASH_API_URL` points the CLI's callbacks at the backend service. That
+  setting carries no default — every container that execs a turn names it, which
+  the shipped compose file does, and a backend started outside compose sets its
+  own address.
 - The Developer Platform console can now point a workspace's agents at a local
   model: the curator page has a "Local model" section that connects an
   OpenAI-compatible endpoint (Ollama or similar — a tunnel or self-host) on

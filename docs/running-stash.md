@@ -112,6 +112,18 @@ Before starting:
   customers' material. With neither, every scheduled curator skips
   every tick — the backend logs `no runnable model` at WARNING and each curator
   row reads `No model connected` until a model exists.
+- An agent or curator turn that runs its shell on your machine dials your own API at
+  `LOCAL_STASH_API_URL`, and that setting deliberately has no default: `localhost` is the
+  backend only when the turn and the API share one machine, so an address the code invented
+  at import time is how a worker container ends up dialing itself — it reads its own feed,
+  spends the pass, and writes nothing. The shipped `docker-compose.prod.yml` names
+  `http://backend:3456` for every container that can exec a turn (`worker`, `heavy-worker`,
+  `sync-worker`, and `backend` itself, where a Telegram or Slack agent turn runs), so a
+  compose install needs nothing extra; a backend started outside compose exports the value
+  itself, and a dev laptop's own value is `http://localhost:3456`. A lane whose address is
+  missing, refused, or answered by some other service now fails its run and its curator row
+  names this setting and what it observed, instead of reading like a lane that had nothing
+  to curate.
 - A local model endpoint asks how large that server's context window is, and stores it
   with the box. Nothing infers the size from a model name and nothing scrapes it off the
   endpoint: the number is the operator's to state, because it is a fact about the other

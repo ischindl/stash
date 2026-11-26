@@ -75,6 +75,19 @@ def parse_agent_exec_mode() -> str:
     return value
 
 
+def parse_local_stash_api_url() -> str | None:
+    """The address a locally exec'd turn calls our own API at, or None.
+
+    No default: `localhost` is the backend only when the turn and the API share
+    one machine, so an address invented at import time is how a worker container
+    ends up dialing itself — it reads its own feed, spends a turn and writes
+    nothing, and its row cannot tell that from an idle lane. Absence is answered
+    by the only reader, `sprite_service.local_agent_env`, which refuses the turn
+    naming this setting rather than handing out an address it never checked.
+    """
+    return os.getenv("LOCAL_STASH_API_URL")
+
+
 def parse_required_when_enabled(name: str, enabled: bool, enabled_name: str) -> str | None:
     value = os.getenv(name)
     if not enabled:
@@ -381,13 +394,8 @@ class Settings:
         "SPRITES_STASH_API_URL", AGENT_EXEC_MODE == "sprites", "AGENT_EXEC_MODE=sprites"
     )
     # What the `stash` CLI inside a locally exec'd agent turn calls back to.
-    # The localhost default is right when the backend and the harness share a
-    # machine (the dev-laptop case); a containerized deployment must set this
-    # to the backend service's hostname — localhost in a worker container is
-    # not the backend.
-    LOCAL_STASH_API_URL: str = os.getenv(
-        "LOCAL_STASH_API_URL", f"http://localhost:{os.getenv('PORT', '3456')}"
-    )
+    # No default by design; `parse_local_stash_api_url` says why.
+    LOCAL_STASH_API_URL: str | None = parse_local_stash_api_url()
     AGENT_TURN_TIMEOUT_SECONDS: int = int(os.getenv("AGENT_TURN_TIMEOUT_SECONDS", "600"))
     # How many of ONE curator's drain parts may hold a model turn at once, enforced
     # per endpoint identity rather than per process (STAS-461). Three is measured, not
