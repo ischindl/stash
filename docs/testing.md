@@ -152,8 +152,9 @@ back with no `passed`/`skipped` line and therefore satisfies no acceptance crite
 result, and repeating it is not progress. `fn_run_verification` is the other sanctioned form, and it is for
 a command that fits inside one call: a package, a file, a `-k` slice. The slowest `fn_run_verification` row
 this project's `.fusion/tasks/STAS-*/agent-log.jsonl` ever returned is 1 677 894 ms on an `executor` row,
-carrying no card id or timestamp because the log reader a lane is given returns row types and timestamps
-but no duration; a suite of this length therefore sits at the edge of what that surface has handed back.
+carried by card 459 (`19:01:20.010Z` `tool` row to `19:29:17.904Z` `tool_result` row in
+`.fusion/tasks/STAS-459/agent-log.jsonl`); a suite of this length therefore sits at the edge of
+what that surface has handed back.
 One whole-suite attempt
 through it is on the record unanswered: card 492 announced `Now the full suite (AC (h) requires it)` at
 `2026-11-22T12:24:43.173Z` in `.fusion/tasks/STAS-492/agent-log.jsonl` and issued the call one row later
@@ -169,9 +170,10 @@ reported as itself beside the counts, not merged into them.
 
 Why these citations name rows and not numbers alone: a `tool` row in `.fusion/tasks/*/agent-log.jsonl`
 carries the tool name in `text` and never the command or its arguments, so a lone timestamp on a call row
-says nothing once the run that made it is gone. A duration is not an address either - the same 600174 ms
-and 600225 ms also sit on `bash` row pairs of card 448 on 2026-11-15 and of card 438 on 2026-11-14, the
-latter written by that card's `merger`. Cite the `text` row that announced the command, or the `tool` row
+says nothing once the run that made it is gone. A duration is not an address either - the 600174 ms
+sits on a `bash` pair of card 448 on 2026-11-15 (`05:23:18.345Z` to `05:33:18.519Z`) and the 600225 ms on
+a `bash` pair of card 438 on 2026-11-14 (`09:54:24.248Z` to `10:04:24.473Z`), the latter written by that
+card's `merger`. Cite the `text` row that announced the command, or the `tool` row
 and the `tool_result` row whose gap is the duration, each named by card id and timestamp; a figure no row
 carries is not citable, and this document cites none.
 
