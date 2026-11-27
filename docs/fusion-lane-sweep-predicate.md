@@ -14,6 +14,33 @@ by a hunch about the lane's age:
    exits `0`. When it is absent **only** because finalization recorded the no-op proof (reason
    `no-net-changes`), that substitution applies and the sweep must print that it used it.
 4. `git diff --quiet refs/heads/main...<lane>` exits `0` — the lane contributes no content trunk lacks.
+   A lane whose contribution is a **deletion** cannot satisfy this form even when it is fully landed:
+   the three-dot diff compares the lane with the merge base, so a path the lane deleted still reads as
+   a lane-side change after trunk deleted that same path under its own commit. For those paths the
+   content test is `git cat-file -e refs/heads/main:<path>`, which must fail for every path the lane
+   removed against the merge base; when it fails for all of them, conjunct 4 holds in substance even
+   though the diff exits `1`, and the sweep prints both numbers. STAS-510 measured 399 such files on
+   2026-11-26, 396 of them the removal STAS-487 had already landed on its own.
+   For a lane that deleted, that exit code is necessary and not sufficient; the content probes decide it,
+   and they decide the paths the lane left standing by the same rule. `git diff --diff-filter=d
+   --name-only <merge-base> <lane>` lists those paths and `git diff --quiet <lane> refs/heads/main --
+   <path>` must exit `0` for each. Where it exits `1` the path is carried only on proof of both halves:
+   trunk edited that path itself after the merge base, so `git log --oneline
+   <merge-base>..refs/heads/main -- <path>` prints commits, and `git grep -F -n` over trunk's copy still
+   finds what the lane introduced there while the text the lane removed is gone from it. A path trunk
+   never touched after the merge base, a file the lane added for instance, is lane-side content and the
+   sweep keeps the lane: proving only the deletions would read a lane that also adds a novel file as a
+   no-op. Re-measured at trunk `4fa3fe0c8` on 2026-11-26 (lane tip `777f1b8b5`, merge base `f8bbd7016`):
+   the three-dot exits `1` over 399 paths, 396 of them deletions, and
+   `git cat-file -e refs/heads/main:<path>` fails for all 396; of the 3 left standing,
+   `docker-compose.founder.yml` and `backend/services/memory_service.py` answer `0` to the two-way diff,
+   while `docs/testing.md` answers `1` only because six trunk commits edited it after that merge base,
+   and it carries both markers the lane introduced there (`976 of 2000 = 48.8%`,
+   `2026-11-12T03:39:50.351Z`) and no longer carries the figure that lane replaced
+   (`49.3% over 2,000`, present at the merge base, absent from trunk). Under this condition
+   `fusion/stas-510` contributes nothing trunk lacks even at exit `1`; read without it, a lane whose
+   whole delivery is a deletion could never satisfy conjunct 4, and no sweep holding this document could
+   ever have closed it.
 5. `git cherry -v refs/heads/main <lane>` — report the `+` count. Patch-id is **evidence, never a
    conjunct**: this project lands by squash (`mergeStrategy=direct`,
    `directMergeCommitStrategy=always-squash`), so a legitimate landing changes patch-ids by design.
