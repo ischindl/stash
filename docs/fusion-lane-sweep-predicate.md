@@ -13,15 +13,19 @@ by a hunch about the lane's age:
 3. When `mergeDetails.commitSha` is present, `git merge-base --is-ancestor <commitSha> refs/heads/main`
    exits `0`. When it is absent **only** because finalization recorded the no-op proof (reason
    `no-net-changes`), that substitution applies and the sweep must print that it used it.
-4. `git diff --quiet refs/heads/main...<lane>` exits `0` — the lane contributes no content trunk lacks.
-   A lane whose contribution is a **deletion** cannot satisfy this form even when it is fully landed:
+4. The lane contributes no content trunk lacks. The screen is `git diff --quiet refs/heads/main...<lane>`,
+   which must exit `0`; the substance is `git merge-tree --write-tree refs/heads/main <lane>`, which must
+   exit `0` and print a tree equal to `refs/heads/main^{tree}` — the section below spells out both. A lane
+   whose contribution is a **deletion** cannot satisfy the screen even when it is fully landed:
    the three-dot diff compares the lane with the merge base, so a path the lane deleted still reads as
    a lane-side change after trunk deleted that same path under its own commit. For those paths the
-   content test is `git cat-file -e refs/heads/main:<path>`, which must fail for every path the lane
-   removed against the merge base; when it fails for all of them, conjunct 4 holds in substance even
-   though the diff exits `1`, and the sweep prints both numbers. STAS-510 measured 399 such files on
+   content test is `git cat-file -e refs/heads/main:<path>`, that same oracle applied one path at a time,
+   and it stays because the deletion blindness is easiest to see per path; it must fail for every path the
+   lane removed against the merge base, and when it fails for all of them conjunct 4 holds in substance
+   even though the diff exits `1`, and the sweep prints both numbers. STAS-510 measured 399 such files on
    2026-11-26, 396 of them the removal STAS-487 had already landed on its own.
-   For a lane that deleted, that exit code is necessary and not sufficient; the content probes decide it,
+   For a lane that deleted, that exit code is necessary and not sufficient; equality of the oracle's tree
+   with `refs/heads/main^{tree}` is the sufficient form of that same question. The content probes decide it,
    and they decide the paths the lane left standing by the same rule. `git diff --diff-filter=d
    --name-only <merge-base> <lane>` lists those paths and `git diff --quiet <lane> refs/heads/main --
    <path>` must exit `0` for each. Where it exits `1` the path is carried only on proof of both halves:
@@ -45,7 +49,49 @@ by a hunch about the lane's age:
    conjunct**: this project lands by squash (`mergeStrategy=direct`,
    `directMergeCommitStrategy=always-squash`), so a legitimate landing changes patch-ids by design.
 
-Conjunct 4 is what makes the sweep safe, and conjunct 1 is what keeps the audit trail alive.
+Conjunct 4 is what makes the sweep safe, and conjunct 1 is what keeps the audit trail alive: the tree
+decides content, and the card's status decides whether an obligation is still open.
+
+## The substance of conjunct 4, and the three things it does not decide
+
+`git merge-tree --write-tree refs/heads/main <lane>` answers the conjunct in one shot: it merges trunk with
+the lane without touching the working tree, prints the resulting tree, and exits `0` on a clean merge. That
+printed tree equal to `refs/heads/main^{tree}` is the substance of conjunct 4 — the merge produced nothing
+trunk does not already hold. The second operand is named deliberately: trunk's tree, not the lane's merge
+base. The same primitive carries a different question in `.changeset/stas-427-absorb-origin-main.md:36`,
+where a merge whose committed tree equalled the `merge-tree` of its own parents had nothing picked by hand.
+
+- **A non-zero exit is a conflict, not an identity.** A lane the oracle refuses to merge clean does not
+  answer "adds nothing"; it answers "cannot be merged as it stands", and the sweep keeps it. This is the
+  honest door for a deletion lane whose paths trunk has since edited: the per-path probe was written
+  expecting to carry those lanes, and where trunk has touched them it cannot.
+- **Identity does not excuse conjuncts 1 to 3.** It decides content and nothing else. Conjunct 3 still
+  demands `commitSha` containment, it has no operand unless finalization recorded the no-op proof reason
+  that conjunct 3 names, and the sweep must print that it used that substitution. A lane whose identity
+  holds while its own card is still open is delivered work, not deletable work.
+- **Identity is neither conditioned nor justified by fast-forwarding.** `git merge-base --is-ancestor`,
+  whose one legitimate place in this predicate is conjunct 3's containment test on the finalization commit,
+  and `git rev-list --left-right --count` are neither a condition of tree identity nor an argument for it.
+  This project lands by squash and finalization deletes the lane's ref after a fast-forward too, so neither
+  reachability nor a commit count says whether a lane carries content; this file's closing section already
+  records a lane's `left-right` count moving on one trunk with no lane-side action at all.
+
+Measured on 2026-11-28 at trunk `a36a28b5f181f55219a7a0f5e3701f5d2e01c6f4`, whose tree is
+`fdec077427713822e5d400ae22a52b6026f3659d`, one no-op lane and one lane carrying content. The two rows
+disagree in their verdict by construction, and that disagreement is the point:
+
+- `fusion/stas-510` at tip `777f1b8b5bd317807036c18e257cf7f25b1029cd`: the oracle exits `0` and prints
+  `fdec077427713822e5d400ae22a52b6026f3659d`, trunk's own tree — **identity holds**. The screen says the
+  opposite: it exits `1` here too, over 399 paths, 396 of them deletions with every probe failing — the
+  same figures the block above measured at `4fa3fe0c8`, the quantities being all paths and deleted paths
+  respectively. And `git rev-list --left-right --count refs/heads/main...refs/heads/fusion/stas-510`
+  prints `16 3`, a non-zero right-hand count sitting on the same row as a full identity. A sweep reading
+  the diff and the count calls this a lane with content; the tree says it is a lane that adds nothing.
+- `fusion/stas-514` at tip `15d6d395721a8cf5d330691a5b41bd4665483640`: the oracle exits `0` and prints
+  `ee15ae03d402550b61a9355d34bf36fa4e8eaecc`, which is not trunk's tree
+  `fdec077427713822e5d400ae22a52b6026f3659d` — **identity fails**. The screen exits `1` here as well, over
+  5 paths added and 8 modified, so on this row both forms say the lane carries content and the oracle
+  simply does not manufacture a false identity.
 
 ## Why `commitSha` is the trunk-side commit, and where it is missing
 
