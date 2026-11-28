@@ -25,6 +25,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GATE_SOURCE = REPO_ROOT / "backend" / "scripts" / "upstream_gate.py"
 HOOK_SOURCE = REPO_ROOT / ".githooks" / "reference-transaction.sh"
 INSTALLER_SOURCE = REPO_ROOT / "backend" / "scripts" / "install_hooks.py"
+GRAPH_GATE_SOURCE = REPO_ROOT / "backend" / "scripts" / "trunk_graph_gate.py"
+CHECK_HEADS_SOURCE = REPO_ROOT / "backend" / "migrations" / "check_heads.py"
 
 # Mirrors this repository's measured ruff settings, because `absorb` runs ruff over the
 # merged tree and a fixture that lints under different rules would refuse for the wrong
@@ -59,6 +61,28 @@ FIXTURE_MANIFEST = {
     "stamp_only": {},
     "absorbed": [],
 }
+
+# The equipment the graph predicate reads, for the tests that measure it. `alembic.ini` is what
+# makes a checkout applicable at all; the rules and the gate are the shipped files rather than a
+# stub, because a stub would prove the stub works. `backend/migrations/__init__.py` is here
+# because the trusted path imports `backend.migrations.check_heads`. The manifest is the one
+# `FIXTURE_MANIFEST` above cannot be: it carries an `upstream` map, since a manifest without one
+# is itself a refusal, and it books only what the chain below actually shipped.
+ALEMBIC_INI = "script_location = backend/migrations\n"
+GRAPH_FIXTURE_MANIFEST = {
+    "note": "Fixture manifest, booked the way the graph rules read it.",
+    "captured_at": {"commit": "0", "date": "2026-01-01", "head": "0002"},
+    "revisions": {"0001": "first"},
+    "stamp_only": {},
+    "absorbed": [],
+    "upstream": {"0000": "anchor"},
+}
+# The fixture's migration, spelled the way the rules read it: an id and a parent. The template
+# above carries neither line, which is precisely why the fixture's own commits cannot be judged
+# by the real rules and this one can.
+MIGRATION_WITH_HEADS = (
+    '"""Fixture migration {revision}."""\n\nrevision = "{revision}"\ndown_revision = {down}\n'
+)
 
 
 def git(*args: str, cwd: Path) -> str:
@@ -220,6 +244,59 @@ class MiniFork:
             MIGRATION_TEMPLATE.format(revision=revision),
             f"add {revision}_{slug}",
         )
+
+    def manifest_booked_to(self, head: str) -> str:
+        manifest = {
+            **GRAPH_FIXTURE_MANIFEST,
+            "captured_at": {**GRAPH_FIXTURE_MANIFEST["captured_at"], "head": head},
+        }
+        return json.dumps(manifest, indent=1) + "\n"
+
+    def ship_graph_equipment(self) -> None:
+        """Anchor the trunk, then install the real graph rules — both writes unjudged.
+
+        `absorb` first: the fixture's trunk is unanchored by construction, and the graph
+        predicate sits behind the upstream verdict, so a trunk that fails the first predicate is
+        never reached by the second. The equipment commit also lands with no hook linked, and
+        not by accident — the fixture's own migrations are the shape the real rules refuse, so a
+        trunk write that predated this commit would be refused for a reason these tests are not
+        measuring.
+        """
+        assert self.gate("absorb").returncode == 0, "the fixture needs an anchored trunk"
+        equipment = {
+            "alembic.ini": ALEMBIC_INI,
+            "backend/migrations/__init__.py": "",
+            "backend/migrations/check_heads.py": CHECK_HEADS_SOURCE.read_text(),
+            "backend/scripts/trunk_graph_gate.py": GRAPH_GATE_SOURCE.read_text(),
+            "backend/migrations/shipped_revisions.json": self.manifest_booked_to("0002"),
+            "backend/migrations/versions/0001_first.py": MIGRATION_WITH_HEADS.format(
+                revision="0001", down="None"
+            ),
+            "backend/migrations/versions/0002_second.py": MIGRATION_WITH_HEADS.format(
+                revision="0002", down='"0001"'
+            ),
+        }
+        for path, body in equipment.items():
+            target = self.downstream / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body)
+        git("add", "-A", cwd=self.downstream)
+        git("commit", "-q", "-m", "ship the trusted graph rules", cwd=self.downstream)
+
+    def graph_candidate(self, files: dict[str, str], message: str) -> str:
+        """A commit for the trunk to advance onto, made outside `refs/heads/fusion/`.
+
+        Outside the lane namespace deliberately: a lane is judged where it is born and then left
+        alone, while every one of these tests measures the trunk write — the only write the
+        graph predicate covers. The trunk is left checked out so the ref move below is the only
+        write left in the test.
+        """
+        self.git_try("checkout", "-q", "-b", "candidate-for-main")
+        for path, body in files.items():
+            self.commit_file(self.downstream, path, body, message)
+        candidate = self.head("HEAD")
+        self.git_try("checkout", "-q", "main")
+        return candidate
 
 
 @pytest.fixture
@@ -805,6 +882,131 @@ def test_the_hook_lets_the_same_writes_pass_once_the_trunk_is_anchored(fork: Min
     assert advance.returncode == 0, advance.stdout + advance.stderr
     assert fork.git_try("rev-parse", "--verify", "refs/heads/fusion/step-4-demo").returncode == 0
     assert "lane.txt" in fork.git_try("ls-tree", "--name-only", "refs/heads/main").stdout
+
+
+# --------------------------------------------------- the graph predicate inside the same hook
+
+
+def test_the_hook_refuses_a_trunk_write_where_one_id_is_claimed_twice(fork: MiniFork) -> None:
+    """The #712 class refused before the ref moves, which is the whole point of this hook.
+
+    CI sees this pair too, but on `push: branches: [main]` — after the write — so the trunk
+    carries the collision for the length of one deploy. The lane adds a migration that books the
+    id the trunk already shipped, which is the collision no single tree can show: it is visible
+    only in the tree the merge would produce, and `update-ref` names that tree as its candidate.
+    """
+    fork.ship_graph_equipment()
+    fork.link_gate_hook()
+    candidate = fork.graph_candidate(
+        {
+            "backend/migrations/versions/0003_the_other_lane_booked_it_too.py": (
+                MIGRATION_WITH_HEADS.format(revision="0002", down='"0001"')
+            )
+        },
+        "add 0003 carrying the id the trunk already booked",
+    )
+    before = fork.head("refs/heads/main")
+
+    result = fork.git_try("update-ref", "refs/heads/main", candidate, before)
+
+    assert result.returncode != 0, "a trunk write over a duplicate revision id must be refused"
+    assert "graph-gate" in result.stderr, result.stderr
+    assert "is claimed by" in result.stderr, result.stderr
+    assert "0003_the_other_lane_booked_it_too.py" in result.stderr, result.stderr
+    assert "python backend/migrations/check_heads.py" in result.stderr, result.stderr
+    assert fork.head("refs/heads/main") == before, "the refusal must leave the trunk where it was"
+
+
+def test_the_hook_lets_a_trunk_write_that_adds_the_next_head_through(fork: MiniFork) -> None:
+    """The direction the refusal above points at, measured as a pass and not hoped for.
+
+    A gate whose only green case is "no migrations at all" is a gate that gets uninstalled, so
+    this is the ordinary thing a lane does: take the next number, chain it on the head, and move
+    the manifest's booked head along with it. The trunk has to actually move — a refusal that
+    exits zero while leaving the ref still would be the worst possible failure mode.
+    """
+    fork.ship_graph_equipment()
+    fork.link_gate_hook()
+    candidate = fork.graph_candidate(
+        {
+            "backend/migrations/versions/0003_third.py": MIGRATION_WITH_HEADS.format(
+                revision="0003", down='"0002"'
+            ),
+            "backend/migrations/shipped_revisions.json": fork.manifest_booked_to("0003"),
+        },
+        "add 0003_third on the current head",
+    )
+    before = fork.head("refs/heads/main")
+
+    result = fork.git_try("update-ref", "refs/heads/main", candidate, before)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr == "", "a write this gate does not refuse must not be talked at"
+    assert fork.head("refs/heads/main") == candidate
+
+
+def test_the_hook_refuses_when_the_trusted_checkout_lost_the_graph_gate(fork: MiniFork) -> None:
+    """A gate that lost its program refuses rather than waving the write through.
+
+    The graph rules live in the durable checkout, not in the candidate, so a lane cannot delete
+    them; the checkout that holds them can, through an interrupted checkout or a partial upgrade.
+    Measured by deleting the working file with the hook linked and the candidate otherwise legal,
+    because "the rules were not there to read" and "the rules found nothing to refuse" have to
+    arrive as different outcomes.
+    """
+    fork.ship_graph_equipment()
+    fork.link_gate_hook()
+    (fork.downstream / "backend/scripts/trunk_graph_gate.py").unlink()
+    candidate = fork.graph_candidate(
+        {
+            "backend/migrations/versions/0003_third.py": MIGRATION_WITH_HEADS.format(
+                revision="0003", down='"0002"'
+            ),
+            "backend/migrations/shipped_revisions.json": fork.manifest_booked_to("0003"),
+        },
+        "add 0003_third on the current head",
+    )
+    before = fork.head("refs/heads/main")
+
+    result = fork.git_try("update-ref", "refs/heads/main", candidate, before)
+
+    assert result.returncode != 0, "a missing gate must not be read as a pass"
+    assert "graph-gate" in result.stderr, result.stderr
+    assert "backend/scripts/trunk_graph_gate.py" in result.stderr, result.stderr
+    assert fork.head("refs/heads/main") == before
+
+
+def test_the_graph_predicate_does_not_apply_to_a_checkout_without_alembic_ini(
+    fork: MiniFork,
+) -> None:
+    """Applicability answered from the repository's shape, proven from the refused side.
+
+    The same candidate the refusal above blocks passes here, with nothing about the candidate
+    changed, which is the only way to show the switch is the checkout and not the commit. No
+    bypass flag exists for the same reason: a caller able to switch the gate off is a caller able
+    to land the collision. Real checkouts cannot reach this branch — booting this repository
+    reads `alembic.ini` — so the only checkouts that do are synthetic ones like this fixture.
+    """
+    fork.ship_graph_equipment()
+    fork.link_gate_hook()
+    (fork.downstream / "alembic.ini").unlink()
+    candidate = fork.graph_candidate(
+        {
+            "backend/migrations/versions/0003_the_other_lane_booked_it_too.py": (
+                MIGRATION_WITH_HEADS.format(revision="0002", down='"0001"')
+            )
+        },
+        "add 0003 carrying the id the trunk already booked",
+    )
+    before = fork.head("refs/heads/main")
+
+    result = fork.git_try("update-ref", "refs/heads/main", candidate, before)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "graph-gate" not in result.stderr, result.stderr
+    assert fork.head("refs/heads/main") == candidate, (
+        "the trunk has to move for the skip to be real"
+    )
 
 
 # ------------------------------------------------------------------------ the installer

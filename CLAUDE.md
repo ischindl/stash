@@ -45,8 +45,13 @@ refuses any advance of `refs/heads/main` that fails the predicate, and refuses a
 lane only when `main` already carries `origin/main` while that lane's base does not. While `main`
 itself is unabsorbed the lane verdict is reported rather than refused: that hook has no
 `--no-verify`, and the lane whose job is to clear the debt is cut from exactly that base, so the
-hard gate is the trunk ref alone. The daily cadence and the job's forbidden actions are in
-`docs/upstream-absorb-procedure.md`.
+hard gate is the trunk ref alone. The same hook holds a second predicate over the same write: the
+candidate's `backend/migrations/versions/` must read as exactly one head with no revision id
+claimed twice (`backend/scripts/trunk_graph_gate.py`), and it reads the candidate as **text**
+because alembic executes the body of every migration file it is asked about. Neither predicate has
+a bypass, so the way through either one is `python backend/scripts/install_hooks.py --uninstall`
+and the pressure is relieved by renumbering a lane's migration onto the trunk's head. The daily
+cadence and the job's forbidden actions are in `docs/upstream-absorb-procedure.md`.
 
 ### PR creation is operator-gated (operator directive 2026-08-30)
 No agent may open a GitHub PR without the operator's explicit knowledge. Work that

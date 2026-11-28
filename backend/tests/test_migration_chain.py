@@ -25,7 +25,6 @@ MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 VERSIONS = MIGRATIONS / "versions"
 MANIFEST = MIGRATIONS / "shipped_revisions.json"
 _REVISION = re.compile(r'^revision = "([^"]+)"', re.M)
-_DOWN = re.compile(r'^down_revision = (?:"([^"]+)"|None)', re.M)
 
 
 def _script() -> ScriptDirectory:
@@ -39,16 +38,14 @@ def _script() -> ScriptDirectory:
     return ScriptDirectory.from_config(config)
 
 
-def _graph() -> dict[str, str | None]:
-    graph: dict[str, str | None] = {}
-    for path in VERSIONS.glob("*.py"):
-        text = path.read_text()
-        rev = _REVISION.search(text)
-        if not rev:
-            continue
-        down = _DOWN.search(text)
-        graph[rev.group(1)] = down.group(1) if down else None
-    return graph
+def _graph() -> dict[str, list[str]]:
+    """Every revision mapped to the ids it names as its parents.
+
+    Read through `check_heads.parsed_graph` rather than re-parsed here: this file is
+    the guardian of the same property the CI check and the pre-write gate assert, and
+    a second parser would be free to disagree with the guard it is guarding.
+    """
+    return check_heads.parsed_graph(VERSIONS)
 
 
 def test_no_duplicate_revision_ids():
@@ -72,8 +69,7 @@ def test_exactly_one_head():
     """A head is a revision nothing points at. More than one means the graph
     forked and `upgrade head` is ambiguous."""
     graph = _graph()
-    parents = {down for down in graph.values() if down}
-    heads = sorted(set(graph) - parents)
+    heads = check_heads.graph_heads(graph)
     assert len(heads) == 1, f"expected one head, found {heads}"
 
 
@@ -81,7 +77,7 @@ def test_every_parent_exists():
     """A down_revision pointing at a deleted or renamed migration breaks the
     chain just as hard, and is the easy mistake when renumbering."""
     graph = _graph()
-    missing = {rev: down for rev, down in graph.items() if down is not None and down not in graph}
+    missing = {rev: down for rev, downs in graph.items() for down in downs if down not in graph}
     assert not missing, f"down_revision points at a revision that doesn't exist: {missing}"
 
 
@@ -207,7 +203,7 @@ def test_the_real_manifest_passes_every_guard_ci_applies():
     precisely because nothing here called the guard on the real tree.
     """
     errors = check_heads.manifest_collisions(
-        check_heads.revision_files(), list(_script().get_heads())
+        check_heads.revision_files(), list(_script().get_heads()), manifest_path=MANIFEST
     )
     assert not errors, "the real manifest fails its own guard:\n" + "\n".join(errors)
 
@@ -221,7 +217,7 @@ def _booked_ceiling(manifest: dict) -> int:
     return max(booked)
 
 
-def test_each_manifest_rule_fires_on_the_mistake_it_exists_for(tmp_path, monkeypatch):
+def test_each_manifest_rule_fires_on_the_mistake_it_exists_for(tmp_path):
     """A guard nobody has seen red is decoration.
 
     Each rule above is pointed at a synthetic tree that makes exactly the mistake it
@@ -247,14 +243,19 @@ def test_each_manifest_rule_fires_on_the_mistake_it_exists_for(tmp_path, monkeyp
     ceiling = _booked_ceiling(manifest)
     first, second, forked = (f"{ceiling + offset:04d}" for offset in (1, 2, 3))
     stamped_id, stamped_slug = f"{ceiling + 4:04d}", "a_migration_no_build_shipped"
+    # Which manifest the rules read is now an argument, so the tree under test and the
+    # record it is judged against are both named here instead of borrowed from wherever
+    # the test runner happened to sit.
+    manifest_path = MANIFEST
 
     def use_manifest(**overrides):
+        nonlocal manifest_path
         path = tmp_path / "shipped_revisions.json"
         path.write_text(json.dumps({**manifest, **overrides}))
-        monkeypatch.setattr(check_heads, "MANIFEST", path)
+        manifest_path = path
 
     def collide(tree, heads=()):
-        return check_heads.manifest_collisions(tree, list(heads))
+        return check_heads.manifest_collisions(tree, list(heads), manifest_path=manifest_path)
 
     def run(tree, heads):
         return check_heads.new_revision_run_errors(tree, shipped, stamp_only, upstream, heads)
@@ -364,7 +365,7 @@ def test_each_manifest_rule_fires_on_the_mistake_it_exists_for(tmp_path, monkeyp
 
     no_map = {key: value for key, value in manifest.items() if key != "upstream"}
     (tmp_path / "shipped_revisions.json").write_text(json.dumps(no_map))
-    monkeypatch.setattr(check_heads, "MANIFEST", tmp_path / "shipped_revisions.json")
+    manifest_path = tmp_path / "shipped_revisions.json"
     missing = collide({})
     assert any("upstream" in error and "bookings --live" in error for error in missing), missing
 

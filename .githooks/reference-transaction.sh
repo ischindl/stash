@@ -1,10 +1,34 @@
 #!/usr/bin/env bash
-# The trunk may only advance to a commit that is built on upstream's trunk.
+# Two predicates gate a write to `refs/heads/main`: the trunk may only advance to a commit that
+# is built on upstream's trunk, and it may only advance to a commit whose migration graph has
+# exactly one head.
 #
 # Installed by `backend/scripts/install_hooks.py`, which links this file into the repository's
 # shared hook directory. Every checkout on this machine runs the same hook, and that is the
 # point: `refs/heads/main` is one ref shared by all of them, so a gate some checkouts obey is
 # a convention again.
+#
+# The second predicate, in one paragraph. `backend/scripts/trunk_graph_gate.py` unpacks the
+# candidate with `git archive` and reads its `backend/migrations/versions/` as text, applying the
+# rules in `backend/migrations/check_heads.py` taken from THIS checkout — never from the
+# candidate, whose code is never executed. Alembic imports every version file as a module, so
+# asking it for a candidate's heads would run the candidate's code inside a hook that has no
+# `--no-verify`; that is why the head is parsed and not computed. It judges only a write to
+# $TRUNK, and only in a checkout holding `alembic.ini`, which is every real checkout of this
+# repository — booting it reads that file — and no synthetic one. What it refuses is what CI
+# refuses: one revision id claimed by two files, a graph without exactly one head, and every
+# booking rule of `shipped_revisions.json`. It belongs here because CI runs those same rules on
+# `push: branches: [main]`, which is after this write, and on `pull_request`, which this
+# repository's operator gates; a lane is therefore green right up to the moment it lands, while
+# the boot turns duplicate ids into a broken production boot.
+#
+# Both predicates refuse on every path a trunk write can arrive on, an operator's hand-run
+# `git merge --ff-only` in the checkout holding the branch included, because a gate that honours
+# only some paths is a convention again. The one way through is to uninstall it —
+# `python backend/scripts/install_hooks.py --uninstall` — a deliberate, visible, reversible act
+# by a person. `--no-verify` does not exist for a reference-transaction hook. The pressure this
+# gate creates is relieved by renumbering a lane's migration onto the trunk's head, not by
+# routing around it.
 #
 # What it refuses. A trunk that would move to a commit not carrying `origin/main` — the
 # engine's squash-merge advance, the absorb job's publish, a hand-run `git merge`, a
@@ -33,6 +57,7 @@ set -uo pipefail
 
 TRUNK=refs/heads/main
 GATE=backend/scripts/upstream_gate.py
+GRAPH=backend/scripts/trunk_graph_gate.py
 ZERO=0000000000000000000000000000000000000000
 
 # git calls this hook up to three times per transaction — `preparing` before anything is
@@ -64,6 +89,23 @@ refuse() { # $1 = ref being written, $2 = the commit it would name, $3 = the gat
   exit 1
 }
 
+# The graph refusal is its own because the fix is its own: `refuse` above points at `absorb`,
+# and a reader told to absorb upstream when their migration number is taken would be sent to
+# the wrong command by the one message that has to be right.
+refuse_graph() { # $1 = ref being written, $2 = the commit it would name, $3 = the gate's own words
+  local short
+  short=$(git rev-parse --short "$2" 2>/dev/null || printf '%s' "$2")
+  {
+    echo "graph-gate: refused to write $1 at $short."
+    printf '%s\n' "$3"
+    echo "Fix: renumber this lane's migration onto the trunk's current head — one revision id per"
+    echo "file, exactly one head, and shipped_revisions.json booking that head. Then re-check:"
+    echo "python backend/migrations/check_heads.py"
+    echo "The only way past this gate is to uninstall it: python backend/scripts/install_hooks.py --uninstall"
+  } >&2
+  exit 1
+}
+
 while read -r old new ref; do
   case $ref in
     "$TRUNK") kind=trunk ;;
@@ -86,6 +128,34 @@ while read -r old new ref; do
   fi
 
   if verdict=$(python3 "$root/$GATE" check --no-fetch "$new" 2>&1); then
+    if [ "$kind" = trunk ]; then
+      # The rules are read from the checkout that owns the shared hook directory: `.git/hooks/`
+      # is inside the common dir, so its parent is the durable checkout and every worktree asks
+      # that same one. Never the candidate — the code under judgement does not get to say what
+      # is legal. An unresolvable rule source is a refusal, because a gate that silently loses
+      # its rules passes everything it was installed to stop.
+      common=$(git rev-parse --git-common-dir 2>/dev/null) || common=
+      trusted=$(cd "$common/.." && pwd -P 2>/dev/null) || trusted=
+      if [ -z "$trusted" ] || [ "$trusted" = / ]; then
+        echo "graph-gate: refused to write $ref. This hook cannot find the checkout whose rules it trusts, and an unknown rule source is not a pass." >&2
+        exit 1
+      fi
+
+      # A checkout holding no `alembic.ini` has no migration chain to break, and the only
+      # checkouts shaped that way are the synthetic repositories of
+      # `backend/tests/test_upstream_gate.py`: the real one cannot lose the file, since booting
+      # it reads it. Applicability is answered from the repository's shape, never from a
+      # command-line switch, because a bypass handed to the caller is the bypass this hook has
+      # to make impossible.
+      if [ -f "$trusted/alembic.ini" ]; then
+        if [ ! -f "$trusted/$GRAPH" ]; then
+          refuse_graph "$ref" "$new" "$trusted/$GRAPH is not installed there. Reinstall it from the trunk: python backend/scripts/install_hooks.py"
+        fi
+        if ! graph=$(python3 "$trusted/$GRAPH" "$new" 2>&1); then
+          refuse_graph "$ref" "$new" "$graph"
+        fi
+      fi
+    fi
     continue
   fi
 

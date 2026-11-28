@@ -32,9 +32,12 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from alembic.config import Config
-from alembic.script import ScriptDirectory
+if TYPE_CHECKING:
+    # Only for the annotation below: importing alembic loads every version file, and a
+    # caller that reads the text rules must not pay for that (or be able to reach it).
+    from alembic.config import Config
 
 FIX = (
     "Fix: renumber this branch's migration to sit on main's current head — "
@@ -45,22 +48,107 @@ FIX = (
 VERSIONS = Path(__file__).parent / "versions"
 MANIFEST = Path(__file__).parent / "shipped_revisions.json"
 REVISION_LINE = re.compile(r'^revision = "([^"]+)"', re.MULTILINE)
+DOWN_LINE = re.compile(r"^down_revision = (?P<value>.*)$", re.MULTILINE)
+ID_IN_TEXT = re.compile(r'"([^"]+)"')
 
 
-def revision_files() -> dict[str, list[Path]]:
+def revision_files(versions: Path = VERSIONS) -> dict[str, list[Path]]:
     """Every revision id in `versions/`, mapped to the files claiming it.
 
     Exits on a file with no `revision = "..."` line: without an id there is
     nothing left to check, and guessing one would hide the broken file.
+
+    `versions` is a parameter so the same rules can judge a tree that is not this
+    checkout — `backend/scripts/trunk_graph_gate.py` points it at a materialized
+    candidate. The default is this repository's own directory, so `main()` and the
+    CI/boot callers keep passing nothing and are still calling this codepath.
     """
     files_by_id: dict[str, list[Path]] = {}
-    for path in sorted(VERSIONS.glob("*.py")):
+    for path in sorted(versions.glob("*.py")):
         match = REVISION_LINE.search(path.read_text())
         if not match:
             print(f'{path.name} has no `revision = "..."` line', file=sys.stderr)
             sys.exit(1)
         files_by_id.setdefault(match.group(1), []).append(path)
     return files_by_id
+
+
+def parsed_graph(versions: Path = VERSIONS) -> dict[str, list[str]]:
+    """The revision graph as text, without asking alembic.
+
+    Alembic loads each version file as a Python module, so reading a graph through
+    `migration_heads()` runs whatever the file's body says. That is fine for a tree
+    we trust and fatal for a candidate — a `reference-transaction` hook has no
+    `--no-verify`, so executing the candidate's code there is the bypass this gate
+    exists to close. Head counting therefore happens on the two lines alembic itself
+    keys on: `revision` (via `REVISION_LINE`, the same regex `revision_files` uses)
+    and `down_revision`, which is a single id, `None`, or a tuple of ids.
+
+    Anything unparseable exits rather than being skipped: a graph derived from a
+    partially-read directory would name a head the candidate does not have.
+    """
+    graph: dict[str, list[str]] = {}
+    for path in sorted(versions.glob("*.py")):
+        text = path.read_text()
+        revision = REVISION_LINE.search(text)
+        if not revision:
+            print(f'{path.name} has no `revision = "..."` line', file=sys.stderr)
+            sys.exit(1)
+        down = DOWN_LINE.search(text)
+        if not down:
+            print(
+                f"{path.name} has no `down_revision = ...` line, so its place in the "
+                f"graph is unknown and it cannot be counted as anything.\n{FIX}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        graph.setdefault(revision.group(1), []).extend(_parents(path, down.group("value")))
+    if not graph:
+        print(
+            f"{versions} holds no migration file: an empty or missing `versions/` is a "
+            "broken tree, not a tree with nothing to migrate.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return graph
+
+
+def _parents(path: Path, value: str) -> list[str]:
+    """The ids one `down_revision = ...` names: one id, `None`, or a tuple of ids."""
+    value = value.strip()
+    if value == "None":
+        return []
+    if value.startswith("(") and value.endswith(")"):
+        return ID_IN_TEXT.findall(value)
+    if value.startswith('"') and value.endswith('"') and len(value) > 1:
+        return [value[1:-1]]
+    print(
+        f"{path.name} has an unparseable `down_revision = {value}`: this guard reads a "
+        "single quoted id, `None`, or a tuple of quoted ids, and guessing would count a "
+        f"parent that alembic may not see.\n{FIX}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def graph_heads(graph: dict[str, list[str]]) -> list[str]:
+    """The revisions nothing points at, sorted so a refusal names them in one order."""
+    parents = {down for downs in graph.values() for down in downs}
+    return sorted(set(graph) - parents)
+
+
+def head_count_errors(heads: list[str]) -> list[str]:
+    """The error for a graph without exactly one head, in the words `main()` prints.
+
+    Both the CI check and the pre-write gate print from here, because two copies of
+    this sentence are how a guard and a gate drift apart.
+    """
+    if len(heads) == 1:
+        return []
+    return [
+        f"migration graph has {len(heads)} heads ({', '.join(sorted(heads))}); "
+        f"every alembic upgrade will refuse to run.\n{FIX}"
+    ]
 
 
 def duplicate_revision_ids(files_by_id: dict[str, list[Path]]) -> dict[str, list[str]]:
@@ -91,7 +179,9 @@ def revision_slug(path: Path) -> str:
     return path.stem.split("_", 1)[1]
 
 
-def manifest_collisions(files_by_id: dict[str, list[Path]], heads: list[str]) -> list[str]:
+def manifest_collisions(
+    files_by_id: dict[str, list[Path]], heads: list[str], *, manifest_path: Path
+) -> list[str]:
     """Errors for files that book a revision id a deployed build already stamped.
 
     A database stamped `0206` cannot say *which* `0206` it ran, so if a branch
@@ -118,9 +208,10 @@ def manifest_collisions(files_by_id: dict[str, list[Path]], heads: list[str]) ->
     the head the graph actually has, or the file describes a tree older than the one
     it is guarding — see `captured_at_errors`.
     """
-    if not MANIFEST.exists():
+    if not manifest_path.exists():
         return [
-            f"{MANIFEST.name} is missing from {MANIFEST.parent.parent.name}/{MANIFEST.parent.name}/. "
+            f"{manifest_path.name} is missing from "
+            f"{manifest_path.parent.parent.name}/{manifest_path.parent.name}/. "
             "It must list every revision id any deployed build shipped; a missing "
             "manifest is a broken guard, not a passing one. Recreate it by "
             "snapshotting the shipped tree's (id, slug) pairs — see the `note` "
@@ -128,17 +219,17 @@ def manifest_collisions(files_by_id: dict[str, list[Path]], heads: list[str]) ->
             "backend/migrations/shipped_revisions.json`."
         ]
     try:
-        manifest = json.loads(MANIFEST.read_text())
+        manifest = json.loads(manifest_path.read_text())
         shipped: dict[str, str] = manifest["revisions"]
         stamp_only: dict[str, str] = manifest["stamp_only"]
         absorbed: list[str] = manifest["absorbed"]
         upstream = manifest.get("upstream")
     except (OSError, ValueError, KeyError) as e:
-        return [f"{MANIFEST.name} is unreadable or malformed ({e!r}); refusing to guess. "]
+        return [f"{manifest_path.name} is unreadable or malformed ({e!r}); refusing to guess. "]
 
     if not isinstance(upstream, dict) or not upstream:
         return [
-            f'{MANIFEST.name} has no usable "upstream" map of (id, slug) pairs, so the guard cannot '
+            f'{manifest_path.name} has no usable "upstream" map of (id, slug) pairs, so the guard cannot '
             "know which revision ids the upstream trunk is already holding — the STAS-371 "
             "collision class is exactly what that rule refuses, so a manifest without it is "
             "a broken guard, not a passing one. Generate the map with "
@@ -165,7 +256,7 @@ def manifest_collisions(files_by_id: dict[str, list[Path]], heads: list[str]) ->
                     f'shipped (a deployed build stamped it as "{stamp_only[revision]}"). '
                     f"Every DB stamped {revision} would skip this file. Only a revision "
                     f"whose content trunk already ships may be registered as an absorbed "
-                    f'no-op node, in "{MANIFEST.name}" -> "absorbed".\n{FIX}'
+                    f'no-op node, in "{manifest_path.name}" -> "absorbed".\n{FIX}'
                 )
             elif stamp_only[revision] != slug:
                 errors.append(
@@ -177,7 +268,7 @@ def manifest_collisions(files_by_id: dict[str, list[Path]], heads: list[str]) ->
     for revision, slug in sorted(shipped.items()):
         if revision not in files_by_id:
             errors.append(
-                f'{MANIFEST.name} says {revision} ("{slug}") shipped, but versions/ has no '
+                f'{manifest_path.name} says {revision} ("{slug}") shipped, but versions/ has no '
                 f"file for it: a shipped migration was deleted or renamed, which leaves "
                 f"every DB stamped {revision} unresolvable at boot.\n{FIX}"
             )
@@ -384,7 +475,15 @@ def migration_heads(config: Config | None = None) -> tuple[list[str], list[str]]
 
     `config` defaults to the repo's own `alembic.ini`, because the check has to
     resolve the same tree the boot-time upgrade does.
+
+    alembic is imported here rather than at module level: it loads every version
+    file as a module, so a caller that only needs the text rules (`revision_files`,
+    `parsed_graph`, `manifest_collisions`) must not have to carry the library, and
+    `trunk_graph_gate.py` must not be able to reach this function by accident.
     """
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
     script = ScriptDirectory.from_config(config or Config("alembic.ini"))
     try:
         return list(script.get_heads()), []
@@ -404,19 +503,17 @@ def main() -> int:
     errors = (
         duplicate_errors(duplicate_revision_ids(files_by_id))
         + graph_errors
-        + manifest_collisions(files_by_id, heads)
+        + manifest_collisions(files_by_id, heads, manifest_path=MANIFEST)
     )
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
         return 1
 
-    if len(heads) != 1:
-        print(
-            f"migration graph has {len(heads)} heads ({', '.join(sorted(heads))}); "
-            f"every alembic upgrade will refuse to run.\n{FIX}",
-            file=sys.stderr,
-        )
+    count_errors = head_count_errors(heads)
+    if count_errors:
+        for error in count_errors:
+            print(error, file=sys.stderr)
         return 1
     print(f"migration graph ok: single head {heads[0]}")
     return 0

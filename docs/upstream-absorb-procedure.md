@@ -5,6 +5,10 @@ visible half of the anti-fork gate: the rule that our trunk must always carry up
 trunk is enforced by `.githooks/reference-transaction.sh`, and this job is what keeps that
 rule true instead of merely enforced.
 
+That hook holds two predicates over a write to `refs/heads/main`, and this job's publish is one
+such write: the trunk must carry `origin/main`, and the candidate must leave a migration graph
+with exactly one head. The second one is described under *The second predicate* below.
+
 Why a daily cadence and not a weekly one: upstream moves about two commits a day, and the
 last time this was left alone the gap ran six weeks and reached 28 conflicted paths — measured
 2026-11-12 by the job's own refusal list. STAS-427 resolved all 28 on a lane of its own the same day,
@@ -63,6 +67,41 @@ stop. It is not your index to clean.
   this machine.
 - It does not edit `core.hooksPath` or any file under `.git/`.
 
+## The second predicate: the trunk's migration graph
+
+The daily job fetches, merges and publishes; the publish is a compare-and-swap on
+`refs/heads/main`, so the installed hook judges it and refuses it on either predicate. The graph
+predicate refuses a candidate whose `backend/migrations/versions/` has one revision id claimed by
+two files, or a graph with anything other than exactly one head, or any booking violation in
+`shipped_revisions.json` — the same rules `backend/migrations/check_heads.py` prints, which CI
+also runs, but on `push: branches: [main]`: after the ref moved. It belongs on the write because
+the boot applies those migrations on the strength of that ref (`backend/database.py`), and because
+a duplicate id is visible only in the tree a merge would produce — the lane is green right up to
+landing. Three of those collisions reached trunk (#712/#713, #965/#1040, STAS-371's renumber tail)
+and a fourth was repaired on its own lane only after it had been measured (STAS-518); every one of
+them was stopped by a sentence in a review rather than by a mechanism.
+
+Two properties worth knowing before you are on the wrong side of it:
+
+- **It parses; it never runs the candidate.** Alembic imports every migration file as a module —
+  measured: a version file whose body writes a marker leaves that marker on disk when nothing was
+  asked but `ScriptDirectory.from_config(cfg).get_heads()` — so `alembic` is not available to the
+  hook at all.
+  `backend/scripts/trunk_graph_gate.py` unpacks the candidate with `git archive` and reads
+  `revision` and `down_revision` as text, using rules imported from the checkout that owns
+  `.git/hooks/`, never from the tree being judged. It is stdlib-only and writes no git objects, so
+  the hook stays read-only and offline.
+- **It applies to a checkout holding `alembic.ini`, and to nothing else.** Every real checkout of
+  this repository holds that file, because booting reads it; a checkout without it has no chain to
+  break. There is no flag to switch it off, and `--no-verify` does not exist for a
+  reference-transaction hook. The only way through is `python backend/scripts/install_hooks.py
+  --uninstall` — deliberate, visible, reversible, and an operator's act, not a lane's.
+
+What to do when it refuses: renumber the lane's migration onto the trunk's current head — one id
+per file, one head, `shipped_revisions.json` booking that head — and re-check with
+`python backend/migrations/check_heads.py`. This job never renumbers anything itself: it holds no
+license to pick a side, and a revision id is a claim about someone else's number.
+
 ## While upstream is unabsorbed
 
 The trunk still carried this state when STAS-427 finished its lane work on 2026-11-13, and the
@@ -102,4 +141,7 @@ One consequence of there being no bypass: while the trunk is unanchored the hook
 back at the commit it held — is refused too, because that commit is unanchored as well. The way
 through an undo is `python backend/scripts/install_hooks.py --uninstall`, the ref move, then
 install again. Installing is itself refused while the trunk is behind (`--force` overrides), so on
-a machine carrying the debt the order is absorb, then install.
+a machine carrying the debt the order is absorb, then install. The same `--uninstall` is the only
+way past the graph predicate too, for the same reason and with the same meaning: a gate an
+unanchored lane can switch off is not a gate. Uninstalling it is never the fix for a duplicate
+revision id — renumbering the lane is.
