@@ -42,7 +42,13 @@ from backend import database
 from backend.celery_app import celery
 from backend.database import get_pool
 from backend.integrations.slack import client as slack_client
-from backend.services import agent_service, alert_service, sprite_agent_service, sprite_service
+from backend.services import (
+    agent_run_accounts,
+    agent_service,
+    alert_service,
+    sprite_agent_service,
+    sprite_service,
+)
 from backend.services import harness as harness_mod
 from backend.tasks import _celery_helpers, agent_schedules
 
@@ -302,8 +308,10 @@ def test_escape_after_the_lane_recorded_success_leaves_the_record_alone(
     lane = worker_loop.run_until_complete(_lane())
     real_mark_succeeded = agent_service.mark_run_succeeded
 
-    async def mark_succeeded_then_stall(agent_id):
-        await real_mark_succeeded(agent_id)
+    async def mark_succeeded_then_stall(*args, **kwargs):
+        # Forwards whatever the resolve call now carries: the wrapper stands in for
+        # the real function, so it has to accept its whole signature.
+        await real_mark_succeeded(*args, **kwargs)
         _arm_soft_time_limit()
         await _stall()
 
@@ -546,7 +554,10 @@ async def test_a_lane_resolved_while_the_sweep_is_looking_is_not_flipped(pool):
     )
     assert [str(row["id"]) for row in candidates] == [str(lane["id"])]
 
-    await agent_service.mark_run_succeeded(lane["id"])
+    await agent_service.mark_run_succeeded(
+        lane["id"],
+        cost=agent_run_accounts.RunAccount(lane="personal", wall_seconds=1.0, committed=True),
+    )
 
     assert (
         await agent_service.resolve_started_runs(

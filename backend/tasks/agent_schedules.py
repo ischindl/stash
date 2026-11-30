@@ -15,13 +15,21 @@ import logging
 import time
 from collections.abc import Coroutine
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from croniter import croniter
 
 from ..celery_app import celery
 from ._celery_helpers import run_async
+
+if TYPE_CHECKING:
+    # The services module pulls the pool, and this file is imported by the beat
+    # dispatcher before a pool exists, so every `..services` import here is a lazy
+    # one inside the function that needs it. The run-account types appear in two
+    # signatures, which is the only place the name has to be known without being
+    # imported.
+    from ..services import agent_run_accounts
 
 logger = logging.getLogger(__name__)
 
@@ -258,11 +266,13 @@ async def _run_curator_now(
     local endpoint is unmetered: the inference would answer "success" and run
     nothing, which is the silent no-op this card exists to remove."""
     from ..services import (
+        agent_run_accounts,
         agent_service,
         scoped_curation_service,
         sprite_agent_service,
     )
 
+    dispatch_started = time.monotonic()
     agent = await agent_service.get_agent_by_id(agent_id)
     workspace = await scoped_curation_service.workspace_for_agent(agent)
     if catchup_remaining is None:
@@ -281,7 +291,24 @@ async def _run_curator_now(
             )
     except sprite_agent_service.TurnInProgress:
         # No mark_run and no charge happened: leave the active run untouched.
+        # The meter still gets its row, because this dispatch is over and an
+        # operator asking what the week cost is asking about this dispatch too. It
+        # writes the meter and NOT the `agents` row because that row is one shared
+        # per-agent slot which the run still in flight owns and will itself
+        # resolve; `agent_run_accounts` is append-only per dispatch, so a row here
+        # describes this declined tick without writing over anybody's state.
         logger.info("agent schedule: curator %s is busy; skipping", agent_id)
+        await agent_run_accounts.record(
+            agent_id,
+            "skipped",
+            agent_run_accounts.RunAccount(
+                lane=agent_run_accounts.lane_of(
+                    workspace=workspace, is_curator=bool(agent["is_curator"])
+                ),
+                reason="already_running",
+                wall_seconds=time.monotonic() - dispatch_started,
+            ),
+        )
 
 
 def _run_lock(agent: dict, workspace, part_id: str | None = None):
@@ -531,12 +558,18 @@ async def _run_curator_locked(
     agent, workspace, full_history, metered, catchup_remaining, catchup, platform_initiated
 ):
     from ..services import (
+        agent_run_accounts,
         agent_service,
         curation_service,
         sprite_agent_service,
     )
 
     agent_id = UUID(str(agent["id"]))
+    # Named at the entry, before the first guard can return: the fan-out branch below
+    # resolves a charged run without ever reaching the turn clock, and a run that
+    # charged the month on a dispatch with no clock at all would file an estimate it
+    # could have measured.
+    locked_started = time.monotonic()
     # A platform-triggered pass (first-day, catch-up) is only for a curator the
     # user left switched on. The question is the TRIGGER, so it reads the trigger:
     # inferring it from `metered` would misanswer the moment a user-triggered run
@@ -631,9 +664,22 @@ async def _run_curator_locked(
                 current = await agent_service.get_agent_by_id(agent_id)
             await _coordinate_drain_parts(current, compose_here=True)
         except Exception as exc:
-            await agent_service.mark_run_failed(agent_id, str(exc), metered=metered)
+            await agent_service.mark_run_failed(
+                agent_id,
+                str(exc),
+                metered=metered,
+                cost=_failed_cost("personal", exc, time.monotonic() - locked_started),
+            )
             raise
-        await agent_service.mark_run_succeeded(agent_id)
+        # This branch spends no model turn — it plans, folds and hands free parts off
+        # — so it can name its lane and its seconds and nothing else: no grant was
+        # priced, nothing was read, and no commit happened here. NULL is what it knows.
+        await agent_service.mark_run_succeeded(
+            agent_id,
+            cost=agent_run_accounts.RunAccount(
+                lane="personal", wall_seconds=time.monotonic() - locked_started
+            ),
+        )
         return
     draining = full_history or drain is not None
     if draining:
@@ -663,7 +709,7 @@ async def _run_curator_locked(
     # a 24-minute backfill read as a stalled one. The lane is named because the two
     # lanes owe different follow-up lines: only the scoped one emits the per-pass
     # drain meter.
-    lane = "scoped" if workspace is not None else "personal"
+    lane = agent_run_accounts.lane_of(workspace=workspace, is_curator=True)
     logger.info(
         "agent schedule: curator %s turn started lane=%s full_history=%s metered=%s",
         agent_id,
@@ -679,6 +725,14 @@ async def _run_curator_locked(
     # Seconds-resolution stamp so a manual run never shares a session with
     # the beat's minute-stamped run.
     stamp = now.strftime("%Y%m%d%H%M%S")
+    # What the account may claim beyond the wall, captured as the run earns it: the
+    # grant this pass was priced with, the batch it was actually shown, and whether it
+    # reached a commit. The scoped lane learns none of these at this level — its
+    # descent prices and checkpoints one window at a time inside its own loop — so its
+    # row leaves all three NULL rather than parsing a guess out of a summary string.
+    handed = window.budget if window is not None else None
+    characters_read: int | None = None
+    committed: bool | None = None
     try:
         await _run_turn(agent, stamp, workspace, read, draining, window)
         if workspace is None:
@@ -694,6 +748,9 @@ async def _run_curator_locked(
                 pass_budget = window.budget
             else:
                 pass_budget = None
+            # A draining pass was priced by the drain budget, not by a window it never
+            # had, so the grant it reports is that same number and nothing else.
+            handed = pass_budget
             through = await curation_service.complete_through(
                 UUID(str(agent["user_id"])),
                 curation_service.position_of(agent),
@@ -716,7 +773,20 @@ async def _run_curator_locked(
                     # call would be a second meter, and the two could disagree.
                     read_seconds = await sprite_agent_service.read_phase_seconds(agent, stamp)
                     _log_personal_pass(agent_id, through, window, read_seconds)
-        await agent_service.mark_run_succeeded(agent_id)
+                    # The batch's own size, never the budget it was priced at: the same
+                    # distinction `_log_personal_pass` prints on the line above.
+                    characters_read = window.characters
+            committed = True
+        await agent_service.mark_run_succeeded(
+            agent_id,
+            cost=agent_run_accounts.RunAccount(
+                lane=lane,
+                wall_seconds=time.monotonic() - started,
+                characters_handed=handed,
+                characters_read=characters_read,
+                committed=committed,
+            ),
+        )
         wall = time.monotonic() - started
         logger.info(
             "agent schedule: curator %s turn finished lane=%s wall=%.1fs",
@@ -730,9 +800,23 @@ async def _run_curator_locked(
             await _sample_personal_pass(agent, window, read_seconds)
     except Exception as e:
         if workspace is not None and isinstance(e, sprite_agent_service.TurnInProgress):
-            await _skip_busy_curator(agent_id, metered=metered)
+            await _skip_busy_curator(
+                agent_id,
+                metered=metered,
+                cost=agent_run_accounts.RunAccount(
+                    lane=lane,
+                    reason="already_running",
+                    wall_seconds=time.monotonic() - started,
+                    characters_handed=handed,
+                ),
+            )
             return
-        await agent_service.mark_run_failed(agent_id, str(e), metered=metered)
+        await agent_service.mark_run_failed(
+            agent_id,
+            str(e),
+            metered=metered,
+            cost=_failed_cost(lane, e, time.monotonic() - started, handed),
+        )
         if isinstance(e, sprite_agent_service.RunCeilingExceeded):
             if window is not None and not e.by_user:
                 # Shielded, because this branch re-raises: an awaited write on a task the
@@ -836,6 +920,7 @@ async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, met
     from ..config import settings
     from ..database import get_pool
     from ..services import (
+        agent_run_accounts,
         agent_service,
         curation_service,
         sprite_agent_service,
@@ -873,6 +958,13 @@ async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, met
     started = time.monotonic()
     gauge_member: tuple[str, UUID, str] | None = None
     charged = False
+    # The grant this part is priced with, read once. It is named here rather than at
+    # its one use because the account below has to report the SAME number the commit
+    # was bounded by, and a second call would be a second source for a budget the part
+    # may never have been handed at all (an empty window never asks for one). It stays
+    # outside the `window_has_rows` arm on purpose: the failure branch below reads it,
+    # and a name a raise could leave unbound is a crash on top of the real crash.
+    pass_budget: int | None = None
     if window_has_rows:
         identity = await _part_endpoint_identity(agent)
         if identity is None:
@@ -941,13 +1033,14 @@ async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, met
                     "the slot stays open at its committed position for the next dispatch",
                     by_user=exc.by_user,
                 ) from exc
+            pass_budget = await curation_service.drain_budget_of(row)
             through = await curation_service.complete_through(
                 owner,
                 curation_service.position_of(row),
                 slot_to,
                 agent["curator_wiki"],
                 agent.get("curator_folder_id"),
-                max_event_chars=await curation_service.drain_budget_of(row),
+                max_event_chars=pass_budget,
             )
         else:
             # An empty window earns its edge without a model turn: the rows are not
@@ -972,7 +1065,12 @@ async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, met
             )
     except Exception as exc:
         if charged:
-            await agent_service.mark_run_failed(agent_id, str(exc), metered=metered)
+            await agent_service.mark_run_failed(
+                agent_id,
+                str(exc),
+                metered=metered,
+                cost=_failed_cost("part", exc, time.monotonic() - started, pass_budget),
+            )
         raise
     finally:
         if gauge_member is not None:
@@ -981,7 +1079,17 @@ async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, met
         # The part resolves its own stamp — each part spends its own paid turn, and
         # `mark_run`'s promise runs through here: `last_run_*` ends naming THIS
         # dispatch, the most recently resolved one (a known limit, not a silent one).
-        await agent_service.mark_run_succeeded(agent_id)
+        # `characters_read` stays NULL: this lane never counted what it was shown, as
+        # its own meter line says by printing the report's length and not a read count.
+        await agent_service.mark_run_succeeded(
+            agent_id,
+            cost=agent_run_accounts.RunAccount(
+                lane="part",
+                wall_seconds=time.monotonic() - started,
+                characters_handed=pass_budget,
+                committed=through.at >= slot_to,
+            ),
+        )
     logger.info(
         "drain part=%s agent=%s committed_through=%s characters=%s wall=%.1fs",
         part_id,
@@ -1605,14 +1713,61 @@ async def _write_part_report_page(owner: UUID, part_id: str, report: str) -> Non
             )
 
 
-async def _skip_busy_curator(agent_id: UUID, *, metered: bool) -> None:
-    """The active run owns the shared outcome; refund only this skipped charge."""
-    from ..services import agent_service
+async def _skip_busy_curator(
+    agent_id: UUID, *, metered: bool, cost: agent_run_accounts.RunAccount
+) -> None:
+    """The active run owns the shared outcome; refund only this skipped charge.
+
+    The account is filed beside the refund rather than through the `agents` row
+    because the row is the run in flight's to resolve: this dispatch owns its own
+    cost line and nothing else, which is what lets a declined tick be counted
+    without rewriting the outcome of a run that is still writing pages.
+    """
+    from ..services import agent_run_accounts, agent_service
 
     if metered:
         await agent_service.refund_run(agent_id)
     logger.info(
         "agent schedule: curator %s is already running; skipping overlapping pass", agent_id
+    )
+    await agent_run_accounts.record(agent_id, "skipped", cost)
+
+
+def _failed_cost(
+    lane: str,
+    exc: BaseException,
+    seconds: float,
+    characters_handed: int | None = None,
+) -> agent_run_accounts.RunAccount:
+    """The account for a run that died, naming the cause class the row cannot hold.
+
+    `agents.last_run_error` keeps the human sentence; this names which of the two
+    ceiling outcomes it was. `RunCeilingExceeded` carries both a wall cut and an
+    operator stop, and only the cut is a `cut`: the seconds a human abandoned are
+    not the seconds the wall took. One spelling of that branch, because four
+    resolve sites need the same answer and a `by_user` test written three ways is
+    three chances to get one wrong.
+
+    `characters_handed` travels because a cut pass is the one failure that knows
+    exactly what it was offered and finished nothing of it; a site that never got a
+    grant leaves it NULL.
+    """
+    from ..services import agent_run_accounts, sprite_agent_service
+
+    ceiling = isinstance(exc, sprite_agent_service.RunCeilingExceeded)
+    cut = ceiling and not exc.by_user
+    reason = "ceiling" if cut else "stopped" if ceiling else "error"
+    return agent_run_accounts.RunAccount(
+        lane=lane,
+        reason=reason,
+        wall_seconds=seconds,
+        characters_handed=characters_handed,
+        cut=cut,
+        # NULL, not False: this branch prices a run that died, and a drain's cut
+        # leaves the passes it already checkpointed standing. Whether anything
+        # committed is a question the failure path cannot answer, and a `False`
+        # here would be an invented fact that no aggregation can undo.
+        committed=None,
     )
 
 
@@ -1914,9 +2069,21 @@ async def _run_due() -> int:
 
 async def _dispatch_due_agent(agent, stamp, workspace):
     from ..config import settings
-    from ..services import agent_auth, agent_service, billing_service, scoped_curation_service
+    from ..services import (
+        agent_auth,
+        agent_run_accounts,
+        agent_service,
+        billing_service,
+        scoped_curation_service,
+    )
 
     user_id = UUID(str(agent["user_id"]))
+    # One clock for the whole gate sequence, so a tick that stops at a gate reports
+    # the seconds the decision cost. Those ticks buy no model turn, and a week of
+    # them on a lane that has been refusing all night is a real cost an operator
+    # asking about the week is entitled to see.
+    gate_started = time.monotonic()
+    lane = agent_run_accounts.lane_of(workspace=workspace, is_curator=agent["is_curator"])
     # Resolve the credential first, before any gate and before any counter. That
     # order is mechanical, not stylistic: the allowance gate may only be applied
     # to a lane the platform pays tokens for, so the metering answer has to exist
@@ -1937,7 +2104,13 @@ async def _dispatch_due_agent(agent, stamp, workspace):
             "under Settings → Cloud agent model",
             agent["id"],
         )
-        await agent_service.mark_run_skipped(agent["id"], "no_credential")
+        await agent_service.mark_run_skipped(
+            agent["id"],
+            "no_credential",
+            cost=agent_run_accounts.RunAccount(
+                lane=lane, wall_seconds=time.monotonic() - gate_started
+            ),
+        )
         return 0
     # Sleep-time compute is metered: free accounts get a monthly curator
     # allowance; Pro and enterprise are unlimited. A lane on the customer's own
@@ -1964,12 +2137,24 @@ async def _dispatch_due_agent(agent, stamp, workspace):
             agent_service.month_runs_used(agent),
             settings.FREE_CURATOR_RUNS_PER_MONTH,
         )
-        await agent_service.mark_run_skipped(agent["id"], "credits")
+        await agent_service.mark_run_skipped(
+            agent["id"],
+            "credits",
+            cost=agent_run_accounts.RunAccount(
+                lane=lane, wall_seconds=time.monotonic() - gate_started
+            ),
+        )
         return 0
     # Cost gate: skip the curator (and the sprite wake) when nothing changed
     # since its watermark. Idle users cost one EXISTS per day.
     if agent["is_curator"] and not await _pending_input(agent, workspace):
-        await agent_service.mark_run_skipped(agent["id"], "no_changes")
+        await agent_service.mark_run_skipped(
+            agent["id"],
+            "no_changes",
+            cost=agent_run_accounts.RunAccount(
+                lane=lane, wall_seconds=time.monotonic() - gate_started
+            ),
+        )
         return 0
     # The only path that charges: this tick dispatched a real run, so it consumes
     # the clock slot and, on a metered lane, one run of the allowance. Every skip
@@ -1983,11 +2168,15 @@ async def _dispatch_due_agent(agent, stamp, workspace):
 
 async def _run_scheduled_agent(agent_id: UUID, stamp: str, metered: bool = True) -> None:
     from ..services import (
+        agent_run_accounts,
         agent_service,
         scoped_curation_service,
         sprite_agent_service,
     )
 
+    # Named before the agent is even loaded, so the personal-lane deferral below can
+    # price a dispatch that never reached the turn.
+    dispatch_started = time.monotonic()
     try:
         agent = await agent_service.get_agent_by_id(agent_id)
     except ValueError:
@@ -2006,7 +2195,17 @@ async def _run_scheduled_agent(agent_id: UUID, stamp: str, metered: bool = True)
             # own credit comes back (`test_busy_scoped_curator_refunds_only_skipped_run`).
             # A scoped lane is metered by definition (the backend's key pays), but the
             # value travels rather than being re-guessed here.
-            await _skip_busy_curator(agent_id, metered=metered)
+            await _skip_busy_curator(
+                agent_id,
+                metered=metered,
+                cost=agent_run_accounts.RunAccount(
+                    lane=agent_run_accounts.lane_of(
+                        workspace=workspace, is_curator=bool(agent["is_curator"])
+                    ),
+                    reason="already_running",
+                    wall_seconds=time.monotonic() - dispatch_started,
+                ),
+            )
             return
         # The personal lane's fence is ours, and the rule that comes with it: a
         # dispatch that never held the fence owns nothing to write, and the monthly
@@ -2017,14 +2216,35 @@ async def _run_scheduled_agent(agent_id: UUID, stamp: str, metered: bool = True)
         # a 3600-second visibility timeout re-delivered a dispatch whose original was
         # 60 minutes into a 90-minute run.
         logger.info(
-            "agent %s has a run in flight — this dispatch defers to it and writes nothing",
+            "agent %s has a run in flight — this dispatch defers to it and writes no agent state",
             agent_id,
+        )
+        # The meter still gets its row: the dispatch is over, and its seconds and its
+        # reason are what an operator asking what the week cost is asking about. What it
+        # does NOT write is the `agents` row — that belongs to the run in flight, which
+        # will resolve it itself. Append-only meter, untouched shared state.
+        await agent_run_accounts.record(
+            agent_id,
+            "skipped",
+            agent_run_accounts.RunAccount(
+                lane=agent_run_accounts.lane_of(
+                    workspace=workspace, is_curator=bool(agent["is_curator"])
+                ),
+                reason="already_running",
+                wall_seconds=time.monotonic() - dispatch_started,
+            ),
         )
 
 
 async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
     from ..database import get_pool
-    from ..services import agent_service, alert_service, curation_service, sprite_agent_service
+    from ..services import (
+        agent_run_accounts,
+        agent_service,
+        alert_service,
+        curation_service,
+        sprite_agent_service,
+    )
 
     agent_id = UUID(str(agent["id"]))
     if agent["run_mode"] != "scheduled":
@@ -2092,6 +2312,16 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
     # its first checkpoint, and reports `failed` nightly while the watermark holds.
     personal_turn = agent["is_curator"] and workspace is None and drain is None
     window = await curation_service.personal_window(agent, now) if personal_turn else None
+    # Named before the `try`: the failure branch below prices the run too, and a raise
+    # could leave a name it reaches for unbound.
+    turn_started = time.monotonic()
+    lane = agent_run_accounts.lane_of(workspace=workspace, is_curator=agent["is_curator"])
+    # Same three facts the curator body reports, earned the same way: what the pass was
+    # priced with, what it was actually shown, and whether it committed. The sprite and
+    # scoped branches never earn them and leave them NULL rather than inventing them.
+    handed = window.budget if window is not None else None
+    characters_read: int | None = None
+    committed: bool | None = None
     try:
         await _run_turn(agent, stamp, workspace, read, drain is not None, window)
         if agent["is_curator"] and workspace is None:
@@ -2109,6 +2339,7 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
                 pass_budget = window.budget
             else:
                 pass_budget = None
+            handed = pass_budget
             through = await curation_service.complete_through(
                 user_id,
                 curation_service.position_of(agent),
@@ -2132,17 +2363,44 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
                     # pair, so neither body holds a number the other does not print.
                     read_seconds = await sprite_agent_service.read_phase_seconds(agent, stamp)
                     _log_personal_pass(agent_id, through, window, read_seconds)
-        await agent_service.mark_run_succeeded(agent_id)
+                    # The batch's own size, never the budget it was priced at: the same
+                    # distinction `_log_personal_pass` prints on the line above.
+                    characters_read = window.characters
+            committed = True
+        await agent_service.mark_run_succeeded(
+            agent_id,
+            cost=agent_run_accounts.RunAccount(
+                lane=lane,
+                wall_seconds=time.monotonic() - turn_started,
+                characters_handed=handed,
+                characters_read=characters_read,
+                committed=committed,
+            ),
+        )
         # Filed after the watermark and the outcome row are durable, never before: a
         # sample write that failed must not strand a pass whose pages are already written.
         if window is not None:
             await _sample_personal_pass(agent, window, read_seconds)
     except Exception as e:
         if workspace is not None and isinstance(e, sprite_agent_service.TurnInProgress):
-            await _skip_busy_curator(agent_id, metered=metered)
+            await _skip_busy_curator(
+                agent_id,
+                metered=metered,
+                cost=agent_run_accounts.RunAccount(
+                    lane=lane,
+                    reason="already_running",
+                    wall_seconds=time.monotonic() - turn_started,
+                    characters_handed=handed,
+                ),
+            )
             return
         logger.exception("agent schedule: run failed for agent %s", agent_id)
-        await agent_service.mark_run_failed(agent_id, str(e), metered=metered)
+        await agent_service.mark_run_failed(
+            agent_id,
+            str(e),
+            metered=metered,
+            cost=_failed_cost(lane, e, time.monotonic() - turn_started, handed),
+        )
         if (
             window is not None
             and isinstance(e, sprite_agent_service.RunCeilingExceeded)

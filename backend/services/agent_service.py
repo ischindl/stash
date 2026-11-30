@@ -4,11 +4,21 @@ An agent is a saved configuration: its model (a provider override), persona
 (extra system prompt), run mode (chat vs scheduled), and channel bindings.
 Every user has one auto-created default agent; chats and channels resolve to an
 agent, whose config shapes the turn.
+
+The four resolve functions below (`mark_run_failed`, `mark_run_skipped`,
+`mark_run_succeeded`, `resolve_started_runs`) are the whole set of ways a run
+state ends, and each one now requires a `RunAccount` so no resolve can happen
+unmetered. The split that matters when reading these: `last_run_at`,
+`last_run_outcome` and `last_run_error` are the lane's CURRENT state — one shared
+slot per agent, read by the API and the watchdogs — while `agent_run_accounts`
+is the cost history, one append-only row per dispatch. Nothing here reads
+`last_run_*` as a cost record; `agent_run_accounts` is the only accounting reader.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
@@ -16,7 +26,8 @@ from fastapi import HTTPException
 
 from ..config import settings
 from ..database import get_pool
-from . import agent_auth
+from . import agent_auth, agent_run_accounts
+from .agent_run_accounts import RunAccount
 from .curation_service import (
     Position,
     drain_derived_through,
@@ -880,12 +891,21 @@ async def mark_run(agent_id: UUID, metered: bool = True) -> int:
     )
 
 
-async def mark_run_failed(agent_id: UUID, error: str, metered: bool = True) -> None:
+async def mark_run_failed(
+    agent_id: UUID, error: str, metered: bool = True, *, cost: RunAccount
+) -> None:
     """Stamp the failure where the API can surface it, and refund the month
     credit — an outage shouldn't eat the free allowance. An unmetered run
     (`metered=False`) never charged one, so it has nothing to refund. The tick
     itself stays consumed (last_run_at), so the beat won't re-fire the same
-    window."""
+    window.
+
+    `cost` is required, so a failure cannot be resolved without being metered; the
+    account is written AFTER the outcome row above, which means an accounting bug
+    never costs a failure its record. Its `reason` is the cause class the row cannot
+    hold (`ceiling`, `stopped`, `error`) and its `cut` separates the wall cut from the
+    operator stop, because the row's `last_run_error` names neither.
+    """
     await get_pool().execute(
         """
         UPDATE agents SET
@@ -898,6 +918,7 @@ async def mark_run_failed(agent_id: UUID, error: str, metered: bool = True) -> N
     )
     if metered:
         await refund_run(agent_id)
+    await agent_run_accounts.record(agent_id, "failed", cost)
 
 
 async def refund_run(agent_id: UUID) -> None:
@@ -930,7 +951,7 @@ async def claim_catchup(agent_id: UUID, limit: int) -> bool:
     )
 
 
-async def mark_run_skipped(agent_id: UUID, reason: str) -> None:
+async def mark_run_skipped(agent_id: UUID, reason: str, *, cost: RunAccount) -> None:
     """Resolve a consumed tick that stopped at a designed scheduler gate, and own
     the WHOLE resolution of that tick.
 
@@ -949,21 +970,43 @@ async def mark_run_skipped(agent_id: UUID, reason: str) -> None:
 
     `last_run_error` stays NULL by design: a designed skip is not a failed run.
     That is what the stale-curator watchdog reads, which is why it names an
-    allowance-stopped curator by its counter and not by an error string."""
+    allowance-stopped curator by its counter and not by an error string.
+
+    `cost` is required for the same reason it is required everywhere: a tick that
+    resolved at a gate still spent the seconds it took to decide, and the account
+    written after the outcome row above is where those seconds live now. The gate
+    word the account carries is stamped here from `reason` rather than handed in on
+    the account, because this function already defines what a gate word becomes —
+    `skipped_{reason}` — and a caller that restated it would be a second source for
+    one fact. A site that named its own reason is refused rather than overwritten.
+    """
+    if cost.reason is not None:
+        raise ValueError(
+            f"mark_run_skipped takes its gate word from `reason`, not from the account: "
+            f"got reason={reason!r} alongside cost.reason={cost.reason!r}"
+        )
     await get_pool().execute(
         "UPDATE agents SET last_run_at = now(), last_run_error = NULL, "
         "last_run_outcome = $2 WHERE id = $1",
         agent_id,
         f"skipped_{reason}",
     )
+    await agent_run_accounts.record(agent_id, "skipped", replace(cost, reason=reason))
 
 
-async def mark_run_succeeded(agent_id: UUID) -> None:
-    """Resolve a run after execution and all post-run bookkeeping complete."""
+async def mark_run_succeeded(agent_id: UUID, *, cost: RunAccount) -> None:
+    """Resolve a run after execution and all post-run bookkeeping complete.
+
+    `cost` is required, so a pass cannot finish unmetered. The account is filed
+    AFTER the outcome row above, in the same order `curator_calibration` files its
+    sample last: an accounting bug must never strand a run whose pages are already
+    written by losing the record that it ran.
+    """
     await get_pool().execute(
         "UPDATE agents SET last_run_outcome = 'ran' WHERE id = $1",
         agent_id,
     )
+    await agent_run_accounts.record(agent_id, "ran", cost)
 
 
 async def resolve_started_runs(agent_ids: list[UUID], error: str, *, metered: bool) -> list[dict]:
@@ -982,22 +1025,47 @@ async def resolve_started_runs(agent_ids: list[UUID], error: str, *, metered: bo
 
     `metered` follows `mark_run_failed`: a run that charged the month credit is
     refunded, one that never charged it is not.
+
+    Every lane this call actually flipped also files an estimated account row: the
+    rescuer was never alive inside the run, so it holds no clock and can name only
+    the outcome and the lane. `lane` is therefore the one thing this statement has
+    to compute for itself, and it computes it with `agent_run_accounts.LANE_CASE`,
+    the SQL spelling of `lane_of` — a row filed under the wrong lane would answer
+    the weekly question wrongly and no caller could correct it after the fact. It
+    takes no `cost` argument, which is why the rescuers' call sites did not move
+    when the meter arrived: an estimate is not something a caller may assert, so
+    this function is its only author.
     """
     rows = await get_pool().fetch(
-        """
+        f"""
         UPDATE agents SET
             last_run_error = left($2, 500),
             last_run_outcome = 'failed',
             month_run_count = CASE WHEN $3
                 THEN greatest(month_run_count - 1, 0) ELSE month_run_count END
         WHERE id = ANY($1::uuid[]) AND last_run_outcome = 'started'
-        RETURNING id, name
+        RETURNING id, name, {agent_run_accounts.LANE_CASE} AS lane
         """,
         agent_ids,
         error,
         metered,
     )
-    return [dict(row) for row in rows]
+    flipped = [dict(row) for row in rows]
+    for lane in flipped:
+        await agent_run_accounts.record(
+            lane["id"],
+            "failed",
+            RunAccount(
+                lane=lane["lane"],
+                reason="unresolved",
+                # NULL, not the default false: a sweep cannot tell a wall cut from a
+                # crash by looking at a row that stopped answering, and a `false` here
+                # would file that ignorance as a measured fact.
+                cut=None,
+                estimated=True,
+            ),
+        )
+    return flipped
 
 
 class CuratorWatermarkConflict(Exception):

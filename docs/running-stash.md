@@ -406,6 +406,40 @@ Before starting:
   the run, and the seconds of a feed somebody abandoned are not what a character costs. That
   run still reports `failed`, still alerts, and teaches the price nothing.
 
+* What every run COST, read from the database rather than from the log. The lines above say
+  what a pass is doing while it happens, and they only exist for a pass that got somewhere: a
+  run cut by its own wall prints no `characters=`, a lane whose allowance is spent prints a
+  warning every tick that the next tick overwrites, and none of it survives log rotation.
+  `agent_run_accounts` is the durable half of the same story — one append-only row per run
+  resolution, so "what did our wall cuts cost this week" is a query rather than a grep over
+  whatever window of the heavy worker's log is still on disk:
+
+  ```bash
+  docker compose exec backend python -m backend.scripts.agent_run_cost --weeks 8
+  ```
+
+  One line per week, lane and outcome, with `--lane` and `--outcome` to narrow it. Every
+  figure prints as `value/N`, where `N` counts the rows that contributed nothing to it: a
+  total shown as `-/12` is twelve runs whose cost was never recorded, not twelve free runs.
+  Read the `N` before the number. Two facts the table keeps deliberately apart:
+
+  * **The token columns are NULL on every row written today.** Nothing in the product reads a
+    provider's usage yet: the personal and part lanes reach the model through the harness,
+    which drops the usage block, and the direct `llm.Turn` path carries no token field. An
+    endpoint's token bill is therefore not answerable from here, and `input_tokens IS NULL`
+    means "no capture seam exists", not "the endpoint is broken". Wall seconds and character
+    counts carry the wall-cut question in the meantime, which is the one being asked.
+  * **A row with `estimated=true` is an admission, not a measurement.** Migration 0278 carried
+    the existing `agents.last_run_*` outcomes in this way, and so does the stranded-run sweep:
+    neither was alive to hold a clock, so every measurement on those rows is NULL rather than
+    invented. The script groups them apart, and a measured line never absorbs them.
+
+  A declined tick is in here too. A dispatch that finds the lane busy writes nothing to the
+  agent row — the run still in flight owns that row and resolves it — but it files its own
+  meter row, because the table counts dispatches while the agent row can only hold the newest
+  one. That is why a week of nightly overlaps finally reads as a count instead of as nine
+  identical warnings in a log nobody opens.
+
 ```bash
 docker compose -f docker-compose.prod.yml config --quiet
 docker compose -f docker-compose.prod.yml pull

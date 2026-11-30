@@ -29,7 +29,12 @@ from httpx import AsyncClient
 
 from backend.config import settings
 from backend.database import get_pool
-from backend.services import agent_service, memory_service, sprite_agent_service
+from backend.services import (
+    agent_run_accounts,
+    agent_service,
+    memory_service,
+    sprite_agent_service,
+)
 from backend.tasks import agent_schedules
 
 from .conftest import FakeRedis
@@ -108,6 +113,19 @@ async def test_self_host_curator_is_skipped_on_every_tick(
     await _make_due(agent)
     assert await agent_schedules._run_due() == 0
     assert await _outcome(agent["id"]) == ("skipped_no_credential", None)
+
+    # The meter carries the same fact the agent row carries, and unlike the row it
+    # keeps both ticks: `agents` holds one outcome and the newest skip overwrites the
+    # older one, which is exactly why "how many nights did this run all week" was
+    # unanswerable before the meter existed. One row per tick, each naming its gate.
+    metered = await get_pool().fetch(
+        "SELECT lane, reason, estimated FROM agent_run_accounts WHERE agent_id = $1 ORDER BY observed_at",
+        agent["id"],
+    )
+    assert [dict(row) for row in metered] == [
+        {"lane": "personal", "reason": "no_credential", "estimated": False},
+        {"lane": "personal", "reason": "no_credential", "estimated": False},
+    ]
 
 
 @pytest.mark.asyncio
@@ -195,7 +213,10 @@ async def test_a_successful_run_clears_the_blocked_state(
     assert await agent_schedules._run_due() == 0
     assert await _outcome(agent["id"]) == ("skipped_no_credential", None)
 
-    await agent_service.mark_run_succeeded(agent["id"])
+    await agent_service.mark_run_succeeded(
+        agent["id"],
+        cost=agent_run_accounts.RunAccount(lane="personal", wall_seconds=1.0, committed=True),
+    )
 
     assert await _outcome(agent["id"]) == ("ran", None)
 

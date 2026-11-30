@@ -17,7 +17,13 @@ from httpx import AsyncClient
 from backend.config import settings
 from backend.database import get_pool
 from backend.integrations.slack import client as slack_client
-from backend.services import agent_auth, agent_service, alert_service, memory_service
+from backend.services import (
+    agent_auth,
+    agent_run_accounts,
+    agent_service,
+    alert_service,
+    memory_service,
+)
 from backend.tasks import agent_schedules
 
 from .conftest import unique_name
@@ -248,7 +254,16 @@ async def test_fresh_curator_stays_quiet(client: AsyncClient, monkeypatch):
 async def test_successful_but_backlogged_curator_still_alerts(client, pool, monkeypatch):
     user_id = await _register(client)
     agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
-    await agent_service.mark_run_succeeded(agent["id"])
+    await agent_service.mark_run_succeeded(
+        agent["id"],
+        cost=agent_run_accounts.RunAccount(
+            lane="personal",
+            wall_seconds=1.0,
+            characters_handed=100,
+            characters_read=80,
+            committed=True,
+        ),
+    )
     await memory_service.push_event(
         user_id, "test", "user_message", "pending", user_id, f"sess-{uuid.uuid4()}"
     )
@@ -976,9 +991,21 @@ async def test_refunds_do_not_change_an_old_month_counter(client, pool, reason):
         agent["id"],
     )
     if reason == "busy":
-        await agent_schedules._skip_busy_curator(agent["id"], metered=True)
+        await agent_schedules._skip_busy_curator(
+            agent["id"],
+            metered=True,
+            cost=agent_run_accounts.RunAccount(
+                lane="personal", reason="already_running", wall_seconds=1.0
+            ),
+        )
     else:
-        await agent_service.mark_run_failed(agent["id"], "Failed")
+        await agent_service.mark_run_failed(
+            agent["id"],
+            "Failed",
+            cost=agent_run_accounts.RunAccount(
+                lane="personal", reason="error", wall_seconds=1.0, committed=None
+            ),
+        )
     assert await pool.fetchval("SELECT month_run_count FROM agents WHERE id=$1", agent["id"]) == 3
 
 
