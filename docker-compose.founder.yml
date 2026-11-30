@@ -29,36 +29,56 @@
 # nothing builds: docker-compose.dogfood.yml declares it as a required interpolation
 # with no default, and compose resolves it for every command, `config` and `up`
 # included. Set it to the same commit's pi overlay, e.g.
-#   BASE_IMAGE=stash-backend:main-f8bbd701-pi docker compose -p stash ... config --quiet
+#   BASE_IMAGE=stash-backend:main-007347cc-pi docker compose -p stash ... config --quiet
 #
-# PINNED 2026-11-22 UTC to `f8bbd701`, trunk's tip, built from a tree detached at exactly it
-# by the runbook. Both hexes name that one commit, and the pin before it (`6a77359f`, 2026-11-21)
-# was ten commits behind trunk when this move started. What the ten carry that this founder stack
-# had never run: the curator phase meter and the budget that skips an oversized instant
-# (STAS-497), a wall-cut personal row priced off its own read-phase reading instead of the wall
-# it spent (STAS-500), a human-stopped turn refused at both personal sample gates (STAS-499), a
-# calibration bound that is never ignored (STAS-503), and a scoped backlog drained newest-window
-# first (STAS-492). The reason those five are the point of this pin is a measurement on the
-# running stack: two passes that died at the wall filed `930.0s/2607ch` and `930.1s/1597ch` -
-# 0.3567 and 0.5824 seconds per character - against committed passes on the same box at
-# `5830ch/99.1s` = 0.017, and because `price` answers the dearest row in its twelve-row window,
-# one dead pass throttled the lane's grant to ~1.6k characters while the smallest instant is
-# 4,000 (`characters=4000 budget=2732` in the worker log, `catch-up chain stopped
-# guard=no_progress`).
+# PINNED 2026-11-30 UTC to `007347cc`, trunk's tip, built from a tree detached at exactly it by the
+# runbook. Both hexes name that one commit. What the eighteen commits above the previous pin
+# (`f8bbd701`, 2026-11-22) carry that this founder stack has never run: a failed pass's calibration
+# bound filed only after an ANSWERED turn (STAS-495), a personal row priced off its own read phase
+# rather than the wall it spent (STAS-513), the purge of every sample taken before that rule existed
+# (migration `0277`), a personal drain seeded when its backlog passes one window (STAS-512), a
+# locally exec'd turn that refuses an unreachable `LOCAL_STASH_API_URL` instead of dialling its own
+# container, spending its pass and writing nothing (STAS-475), per-run accounting of wall seconds and
+# tokens (STAS-514, migration `0278`), and three guards on trunk-ref writes and sweep conjunct 4
+# (STAS-518, STAS-520, STAS-522).
+#
+# This is the first cutover in this file's history that moves the founder database, and it moves it
+# by the boot of a proven image - no hand stamp, per the Prohibition. Two revisions run and their
+# effects are counted, not assumed:
+#   `0277` DELETEs every row of `curator_pass_samples` - 63 rows on the founder's own data - because
+#     a mixed-unit row is byte-indistinguishable in that table and `price` answers the MAXIMUM of a
+#     twelve-row window, so one surviving bad row is decisive for its whole window. Its `downgrade()`
+#     is a deliberate `pass`, which makes this the one irreversible effect of the window: the
+#     recovery from it is a restore, never a downgrade.
+#   `0278` creates `agent_run_accounts` and backfills 32 rows from `agents.last_run_*`, every one
+#     flagged `estimated = true`, which is what the migration itself declares about its own copy.
 #
 # Proof, on a copy of the founder's own database and never on the founder's database: the dump
-# (`pg_dump -Fc`, 4 808 958 017 bytes, rc 0) restored `-j 4` into a pgvector container this
-# deploy owned (rc 0, zero warning lines, 145 tables, stamp `0276`, `history_events` 4 981 271
-# - identical to the founder's own count at the moment of the dump), then booted with the
-# candidate: `Application startup complete` in ~10s, `alembic current` = `0276 (head)` read
-# through the candidate image, zero `Running upgrade` lines, `/health` 200,
-# `x-stash-cli-latest: 0.1.492` = the version at that ref, zero error/traceback/exception lines,
-# and the copy still at `0276` with its 145 tables after the boot. No new revision was expected
-# or seen: `check_heads.py` prints `0276` on this tree and the island already sits there, so the
-# boot IS the proof.
+# (`pg_dump -Fc`, 4 830 785 572 bytes, rc 0, empty stderr, 1036 TOC entries) restored `-j 4` into a
+# pgvector container this deploy owned - rc 0, stamp `0276`, 145 tables, `history_events` 5 008 475
+# and `curator_pass_samples` 63, both identical to the founder's own counts at the moment of the
+# dump. Two goldens built from empty in the same cluster at `0276` and at head (272 revisions, rc 0)
+# bound the content diff: the name-level inventory returns ZERO in both directions, and the stricter
+# read carrying every `indexdef` and `pg_get_constraintdef` returns eleven lines - all eleven are the
+# same CHECK constraints spelled with an older cast (`ARRAY[('x'::character varying)::text, ...]`
+# against a fresh `ARRAY['x'::character varying, ...]::text[]`), and normalizing the cast empties
+# BOTH directions. So nothing trunk head has is missing here, and nothing this island holds is
+# retired. `0277` and `0278` together add exactly 25 objects and retire zero.
 #
-# The dump, the restored copy and the candidate container sit outside this repo under
-# /data2/founder-deploy-f8bbd7016 with the restore log.
+# Booting the candidate against that copy then ran `Running upgrade 0276 -> 0277` and
+# `0277 -> 0278`, answered `/health` 200 with `x-stash-cli-latest: 0.1.492`, and logged zero
+# error/traceback/exception lines. The census moved exactly as those two migrations say and not one
+# column further: stamp `0278`, 146 tables, `curator_pass_samples` 63 -> 0, `agent_run_accounts` 32
+# rows all estimated, `history_events` 5 008 475 unchanged.
+#
+# One warning for the next deployer: `X-Stash-Cli-Latest` does NOT discriminate this pair. It is
+# `0.1.492` at `007347cc` and it was already `0.1.492` at the previous pin, so the response header can
+# no longer tell two stacks apart. `docker inspect` on the five backend lanes and the frontend is the
+# only reading that measures the claim, and it has to be read lane by lane: `sync-worker` is pinned
+# here and running, which the runbook's five-lane `up` example never names. This window names six.
+#
+# The dump, the restored copy, both goldens and the candidate container sit outside this repo under
+# /data2/founder-deploy-007347cc2 with the restore log.
 #
 # Post-cutover readings taken at the pin are carried by the commit that wrote these two hexes -
 # `refs/heads/deploy/main` itself is moved by an `update-ref`, which leaves a reflog row and no
@@ -72,10 +92,10 @@
 
 services:
   backend:
-    image: stash-backend:main-f8bbd701-pi
+    image: stash-backend:main-007347cc-pi
 
   worker:
-    image: stash-backend:main-f8bbd701-pi
+    image: stash-backend:main-007347cc-pi
     # Curator catch-up passes one lane may chain per day, at STAS-490's measured rate:
     # 96 chained passes of a 570 s wall is about a 63% duty cycle of this box's own
     # inference, competing with the operator's chat turns. The code default is 8, and
@@ -84,19 +104,19 @@ services:
       CURATOR_CATCHUP_PASSES: "96"
 
   heavy-worker:
-    image: stash-backend:main-f8bbd701-pi
+    image: stash-backend:main-007347cc-pi
     # The same cadence the worker chain runs under; the beat and the lanes that execute
     # the chain must read one number, not two.
     environment:
       CURATOR_CATCHUP_PASSES: "96"
 
   sync-worker:
-    image: stash-backend:main-f8bbd701-pi
+    image: stash-backend:main-007347cc-pi
 
   beat:
-    image: stash-backend:main-f8bbd701-pi
+    image: stash-backend:main-007347cc-pi
     environment:
       CURATOR_CATCHUP_PASSES: "96"
 
   frontend:
-    image: stash-frontend:main-f8bbd701
+    image: stash-frontend:main-007347cc
