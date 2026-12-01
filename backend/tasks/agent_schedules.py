@@ -34,41 +34,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def curator_catchup_pass_ceiling() -> int:
-    """Catch-up passes one chain may plan, and one lane may claim per 24h.
-
-    Each pass keeps the existing event and time limits, and the next pass is queued
-    separately so a busy account neither waits a day for its next inputs nor monopolises
-    one worker. How many passes that chain may plan is a deployment's number, declared
-    where the other curator knobs live (`settings.CURATOR_CATCHUP_PASSES`, default 8),
-    floored at the month's curator allowance spread across the month that funds it. At
-    the default (`FREE_CURATOR_RUNS_PER_MONTH` = 10, which floors at 10 // 31 = 0) the
-    answer is 8, so a default install is unchanged run for run.
-
-    This is a CADENCE bound and never was the entitlement guard. What protects the
-    allowance is `_chain_permitted`, which asks the cost of the next pass and chains only
-    when that pass spends no platform tokens or its owner genuinely has an unlimited
-    plan; the metered path is `agent_service.curator_allowance_exhausted` on
-    `month_run_count`. Two consequences of reading it this way: the chain dispatches
-    `metered=False`, so raising this number moves `month_run_count` not at all and the
-    allowance figure will never show the spend; and a free lane whose next pass would
-    spend platform tokens is still refused with `guard=not_pro`, so the raise cannot buy
-    an entitlement. What it does unlock is model calls on the deployment's own endpoint -
-    on a local box, that machine's inference time, competing with the operator's own
-    chat turns, because nothing bounds chained passes: `CURATOR_DRAIN_MAX_CONCURRENT_TURNS`
-    bounds drain parts and `_MAX_CONCURRENT_SCOPES` bounds scopes inside one pass.
-
-    The arithmetic maximum is `86,400 / (570 + 15)`, about 147 chained passes of a 570 s
-    wall per lane per day, so a number above roughly 140 is unreachable rather than
-    ambitious. `claim_catchup(agent_id, ceiling - 1)` is the durable per-24h claim, so
-    this number is also what one lane may claim per day, and `guard=catchup_ceiling`
-    fires at it.
-    """
-    from ..config import settings
-
-    return max(settings.CURATOR_CATCHUP_PASSES, settings.FREE_CURATOR_RUNS_PER_MONTH // 31)
-
-
 # A lane whose `started` is older than the longest run a task may legally take has
 # no live worker behind it. Neither rescuer can catch a child killed by the hard
 # time limit, the memory-recycle, or a SIGKILL, so age is the only evidence left,
@@ -192,7 +157,6 @@ def run_curator_now(
     agent_id: str,
     full_history: bool = False,
     metered: bool = True,
-    catchup_remaining: int | None = None,
     catchup: bool = False,
     platform_initiated: bool = False,
 ) -> None:
@@ -200,14 +164,7 @@ def run_curator_now(
     _run_guarded(
         agent_uuid,
         metered,
-        _run_curator_now(
-            agent_uuid,
-            full_history,
-            metered,
-            catchup_remaining,
-            catchup,
-            platform_initiated,
-        ),
+        _run_curator_now(agent_uuid, full_history, metered, catchup, platform_initiated),
     )
 
 
@@ -239,18 +196,12 @@ async def _run_curator_now(
     agent_id: UUID,
     full_history: bool = False,
     metered: bool = True,
-    catchup_remaining: int | None = None,
     catchup: bool = False,
     platform_initiated: bool = False,
 ) -> None:
     """A user-requested curator run: same execution as the daily tick, minus
     the due-check — the user is the trigger. The router already enforced the
     free-tier allowance and resolved credentials.
-
-    `catchup_remaining` defaults to the live entitlement rather than to a
-    constant, because a default argument is frozen at import: a manual run would
-    otherwise chain under the import-time bound while the beat chained under the
-    setting, which is two behaviours from one knob.
 
     `full_history` is the backfill: the run reads with no watermark, but the
     stored watermark is only advanced after success — a failed backfill must
@@ -275,19 +226,11 @@ async def _run_curator_now(
     dispatch_started = time.monotonic()
     agent = await agent_service.get_agent_by_id(agent_id)
     workspace = await scoped_curation_service.workspace_for_agent(agent)
-    if catchup_remaining is None:
-        catchup_remaining = curator_catchup_pass_ceiling() - 1
     try:
         async with _run_lock(agent, workspace):
             agent = await agent_service.get_agent_by_id(agent_id)
             await _run_curator_locked(
-                agent,
-                workspace,
-                full_history,
-                metered,
-                catchup_remaining,
-                catchup,
-                platform_initiated,
+                agent, workspace, full_history, metered, catchup, platform_initiated
             )
     except sprite_agent_service.TurnInProgress:
         # No mark_run and no charge happened: leave the active run untouched.
@@ -554,9 +497,7 @@ async def _commit_personal_drain(agent, watermark_read, drain, through) -> None:
     )
 
 
-async def _run_curator_locked(
-    agent, workspace, full_history, metered, catchup_remaining, catchup, platform_initiated
-):
+async def _run_curator_locked(agent, workspace, full_history, metered, catchup, platform_initiated):
     from ..services import (
         agent_run_accounts,
         agent_service,
@@ -591,15 +532,6 @@ async def _run_curator_locked(
             logger.info(
                 "agent schedule: curator %s declined its catch-up pass guard=no_pending_input",
                 agent_id,
-            )
-            return
-        claimed_through = curator_catchup_pass_ceiling() - 1
-        if not await agent_service.claim_catchup(agent_id, claimed_through):
-            logger.info(
-                "agent schedule: curator %s declined its catch-up pass guard=catchup_ceiling"
-                " claimed_through=%s",
-                agent_id,
-                claimed_through,
             )
             return
     # The compare-and-set anchor for the watermark is the stored position this run
@@ -830,7 +762,7 @@ async def _run_curator_locked(
                 await asyncio.shield(_file_personal_cut(agent, window, stamp))
             # The run's own ceiling ended it, not a broken curator. On the scoped lane
             # each pass it finished is checkpointed and durable, so the unread tail goes
-            # to the next catch-up pass while the chain has bound left. On the personal
+            # to the next catch-up pass while input remains. On the personal
             # lane a cut run committed NOTHING - it has one turn and no mid-run
             # checkpoint - so the chain's progress gate is what stops it there rather
             # than turning a wall into a chain of paid retries. The failure stands: the
@@ -838,15 +770,12 @@ async def _run_curator_locked(
             await _dispatch_curator_catchup(
                 agent,
                 now,
-                catchup_remaining,
                 workspace=workspace,
                 after_ceiling=True,
                 drained=draining,
             )
         raise
-    await _dispatch_curator_catchup(
-        agent, now, catchup_remaining, workspace=workspace, drained=draining
-    )
+    await _dispatch_curator_catchup(agent, now, workspace=workspace, drained=draining)
 
 
 async def _run_curator_part(agent_id: UUID, part_id: str, metered: bool) -> None:
@@ -894,12 +823,11 @@ async def _run_curator_part(agent_id: UUID, part_id: str, metered: bool) -> None
         # taken before `claim_drain_part` wrote its claim into the cursor, so a bare claim is
         # not offered to that gate as progress, and a cut that follows no commit anywhere
         # still halts at `guard=no_progress`. No second chain, ceiling, or cost gate is
-        # invented here — `remaining` is the same `ceiling - 1` an un-parted turn hands, and
-        # `claim_catchup` bounds the day independently of it.
+        # invented here: what bounds the day is the same cost answer an un-parted turn
+        # asks, and nothing else was ever counting the passes.
         await _dispatch_curator_catchup(
             agent,
             datetime.now(UTC),
-            curator_catchup_pass_ceiling() - 1,
             workspace=None,
             after_ceiling=True,
             drained=True,
@@ -1787,7 +1715,7 @@ async def _chain_permitted(agent: dict, workspace) -> bool:
     `workspace is None` would be a second, dumber answer to the same question — the one
     that denied a founder account the only drain its own box could have paid for.
 
-    The order is the one `_dispatch_due_agent` records as mechanical: the credential is
+    The order is the one `_consume_due_tick` records as mechanical: the credential is
     resolved first, and its raise for a lane that cannot run at all (`NeedsAuth`,
     `ProviderNotConfigured`) is kept and deliberately not swallowed here — a lane that
     cannot run is not a lane that was declined for cost, and the two must not read alike.
@@ -1822,7 +1750,6 @@ async def _chain_permitted(agent: dict, workspace) -> bool:
 async def _dispatch_curator_catchup(
     agent: dict,
     run_started: datetime,
-    remaining: int,
     *,
     workspace=_WORKSPACE_UNSET,
     after_ceiling: bool = False,
@@ -1843,7 +1770,6 @@ async def _dispatch_curator_catchup(
         await _queue_curator_catchup(
             agent,
             run_started,
-            remaining,
             workspace=workspace,
             after_ceiling=after_ceiling,
             drained=drained,
@@ -1863,12 +1789,29 @@ async def _dispatch_curator_catchup(
 async def _queue_curator_catchup(
     agent: dict,
     run_started: datetime,
-    remaining: int,
     *,
     workspace=_WORKSPACE_UNSET,
     after_ceiling: bool = False,
     drained: bool = False,
 ) -> None:
+    """Queue the next pass of a catch-up chain, or say in the log why the chain stops.
+
+    There is NO cap on the number of passes. A cap below an account's daily input leaves it
+    permanently behind: the busiest developer accounts add 2-5 million characters each weekday,
+    one pass reads at most 200,000 (`scoped_curation_service._MAX_INPUT_CHARS`), and a bound of
+    8 passes a day left such a wiki 18 days stale. A bound derived from the monthly curator
+    allowance cannot be raised into usefulness either — at shipped defaults it floors at 147
+    chained passes of a walled run, which is below what that same account needs in one day, so
+    the mechanism it supposedly bounded never ran and the lane stayed behind while every gate
+    reported health.
+
+    The chain ends by itself instead: it continues only after a pass that succeeded AND moved a
+    position forward AND left input waiting, and each hop re-answers `_chain_permitted`, which is
+    the entitlement. What that leaves unbounded is the count of passes, and the only thing a pass
+    can spend on an unmetered chain is inference on the deployment's own endpoint — which is what
+    `CURATOR_DRAIN_MAX_CONCURRENT_TURNS` bounds for parts and `_MAX_CONCURRENT_SCOPES` bounds
+    inside one pass. `_alert_stale_curators` reports a lane that still falls behind.
+    """
     from ..services import agent_service, curation_service, scoped_curation_service
 
     if workspace is _WORKSPACE_UNSET:
@@ -1895,6 +1838,10 @@ async def _queue_curator_catchup(
     else:
         through = current["curated_through"]
         before = agent["curated_through"]
+        # An EMPTY cursor says the last batch read everything up to its own watermark, so the
+        # position moved as far as this window reaches and a follow-on pass would run on nothing:
+        # input that arrived during the run waits for the next scheduled tick. A cursor with
+        # unread slots left is the batch that stopped at its budget, which is the pass owed another.
         progressed = not (
             through is None
             or (
@@ -1902,7 +1849,7 @@ async def _queue_curator_catchup(
                 and through <= before
                 and current.get("curation_cursor") == agent.get("curation_cursor")
             )
-        )
+        ) and bool(current.get("curation_cursor"))
     # Sequential rather than one compound `or`, in the same order, so the condition that
     # ended the chain is the condition the log names. A chain stopped by a lapsed Pro
     # entitlement and a chain that finished must not read as the same line.
@@ -1939,21 +1886,10 @@ async def _queue_curator_catchup(
             agent["id"],
         )
         return
-    if remaining <= 0:
-        # Loud, because this is the one bound that silently stops a curator from ever
-        # catching up: the lane is still behind and nothing else will re-queue it until
-        # the next scheduled tick.
-        logger.warning(
-            "agent schedule: curator %s exhausted its %s catch-up passes with input still"
-            " pending; the checkpoint holds the rest for the next scheduled run",
-            agent["id"],
-            curator_catchup_pass_ceiling(),
-        )
-        return
-    # Advancing and bounded are what a chain always required, and the ceiling case keeps
-    # both: the progress gate above refuses a cut run that checkpointed no pass, so a
-    # lane that cannot get through even one pass is never turned into a chain of paid
-    # retries. Permission revocation still ends it, and no personal run is paid here.
+    # Advancing is what a chain always required, and the ceiling case keeps that: the
+    # progress gate above refuses a cut run that checkpointed no pass, so a lane that
+    # cannot get through even one pass is never turned into a chain of paid retries.
+    # Permission revocation still ends it, and no personal run is paid here.
     # A lane that stays closed on a free account is closed by that predicate, not by a
     # test of which lane it is: `_chain_permitted` asks what the next pass costs, and a
     # personal run dialing the customer's own endpoint answers "nothing the allowance
@@ -1964,12 +1900,7 @@ async def _queue_curator_catchup(
     # first paid tier by operator directive (STAS-423).
     run_curator_now.apply_async(
         args=[str(agent["id"])],
-        kwargs={
-            "metered": False,
-            "platform_initiated": True,
-            "catchup_remaining": remaining - 1,
-            "catchup": True,
-        },
+        kwargs={"metered": False, "platform_initiated": True, "catchup": True},
         countdown=15,
     )
 
@@ -2057,17 +1988,42 @@ async def _run_due() -> int:
         if not _is_due(agent["schedule_cron"], agent["last_run_at"], now):
             continue
         workspace = await scoped_curation_service.workspace_for_agent(agent)
+        # `None` on every path that queues nothing, so the answer below cannot be confused
+        # with the lane's own metering answer: `False` is a real dispatch (an unmetered
+        # local box), and it is the only thing besides `True` that may reach the queue.
+        metered: bool | None = None
         try:
             async with _run_lock(agent, workspace):
                 agent = await agent_service.get_agent_by_id(UUID(str(agent["id"])))
                 if _is_due(agent["schedule_cron"], agent["last_run_at"], now):
-                    dispatched += await _dispatch_due_agent(agent, stamp, workspace)
+                    metered = await _consume_due_tick(agent, workspace)
         except sprite_agent_service.TurnInProgress:
+            # The curator's own run holds the fence, and no gate of this tick ran, so no
+            # clock slot was consumed and no meter row written: this agent simply keeps its
+            # next tick. Nothing is queued here either — a task that found the same fence
+            # held would only be the skip this path exists to avoid.
             continue
+        # Queued OUTSIDE the fence, which is what the split above exists for: the worker
+        # takes the same lock, so a task queued while the beat still holds it starts, finds
+        # the fence held, and skips a run whose tick this beat already paid for.
+        if metered is not None:
+            run_scheduled_agent.delay(str(agent["id"]), stamp, metered=metered)
+            dispatched += 1
     return dispatched
 
 
-async def _dispatch_due_agent(agent, stamp, workspace):
+async def _consume_due_tick(agent, workspace) -> bool | None:
+    """Apply the gates to a tick that is due, and answer what the queue needs.
+
+    None means a gate stopped this tick: the caller queues nothing and the tick has already
+    resolved itself through `mark_run_skipped`, which consumed the clock slot and filed the
+    meter row. True/False is the metering answer for the run the caller must now queue, and it
+    travels rather than being re-guessed at the dispatch site, because the credential that
+    decides it is resolved once here, before any gate.
+
+    Nothing here queues. The caller does it after releasing the run fence, which is the only
+    ordering in which the worker can take that fence at all.
+    """
     from ..config import settings
     from ..services import (
         agent_auth,
@@ -2111,7 +2067,7 @@ async def _dispatch_due_agent(agent, stamp, workspace):
                 lane=lane, wall_seconds=time.monotonic() - gate_started
             ),
         )
-        return 0
+        return None
     # Sleep-time compute is metered: free accounts get a monthly curator
     # allowance; Pro and enterprise are unlimited. A lane on the customer's own
     # endpoint costs the platform no tokens, so it has no allowance to spend and
@@ -2144,7 +2100,7 @@ async def _dispatch_due_agent(agent, stamp, workspace):
                 lane=lane, wall_seconds=time.monotonic() - gate_started
             ),
         )
-        return 0
+        return None
     # Cost gate: skip the curator (and the sprite wake) when nothing changed
     # since its watermark. Idle users cost one EXISTS per day.
     if agent["is_curator"] and not await _pending_input(agent, workspace):
@@ -2155,15 +2111,14 @@ async def _dispatch_due_agent(agent, stamp, workspace):
                 lane=lane, wall_seconds=time.monotonic() - gate_started
             ),
         )
-        return 0
+        return None
     # The only path that charges: this tick dispatched a real run, so it consumes
     # the clock slot and, on a metered lane, one run of the allowance. Every skip
     # above resolved its tick through `mark_run_skipped` and touched no counter.
     # This applies to every due agent, curator or not — the counter means worked
     # runs for all of them; only the allowance GATE stays curator-only.
     await agent_service.mark_run(agent["id"], metered=metered)
-    run_scheduled_agent.delay(str(agent["id"]), stamp, metered=metered)
-    return 1
+    return metered
 
 
 async def _run_scheduled_agent(agent_id: UUID, stamp: str, metered: bool = True) -> None:
@@ -2283,7 +2238,7 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
     # over rather than running: this body has no planned-drain branch, and `advance_drain`
     # refuses an un-parted pass on a planned row outright, so a tick that seeded and then spent
     # its own turn would be a guaranteed failure on the row it just seeded. `metered=False`
-    # because the beat already charged this tick in `_dispatch_due_agent` — the one `mark_run`
+    # because the beat already charged this tick in `_consume_due_tick` — the one `mark_run`
     # this path may make per tick is the one that dispatched it — and `platform_initiated=True`
     # because the beat is the trigger.
     if agent["is_curator"] and workspace is None and drain is None:
@@ -2294,7 +2249,6 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
                 workspace,
                 full_history=False,
                 metered=False,
-                catchup_remaining=curator_catchup_pass_ceiling() - 1,
                 catchup=False,
                 platform_initiated=True,
             )
@@ -2427,7 +2381,6 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
         await _dispatch_curator_catchup(
             agent,
             now,
-            curator_catchup_pass_ceiling() - 1,
             workspace=workspace,
             drained=drain is not None,
         )
@@ -2559,12 +2512,19 @@ async def _alert_stale_curators() -> int:
 
     stale = []
     for row in rows:
-        # Allow a slow cron its next scheduled run plus a day's grace. A daily
-        # curator with an old undrained backlog still alerts after 48 hours.
+        # A slow cron gets one full interval plus a day's grace, measured against the live
+        # edge. Ours asked the cron when the NEXT firing after that edge fell and granted a
+        # day from it, which pages a weekly curator on the second day of a week it was never
+        # scheduled to run in; upstream's interval is the same allowance read the right way.
+        # A daily curator with an old undrained backlog still alerts after 48 hours, even
+        # though every nightly run succeeds.
         if row["last_run_outcome"] == "ran":
             try:
-                due = croniter(row["schedule_cron"], row["live_edge"]).get_next(datetime)
-                if now < due + timedelta(hours=24):
+                firings = croniter(row["schedule_cron"], now)
+                first = firings.get_next(datetime)
+                interval = firings.get_next(datetime) - first
+                grace = max(timedelta(hours=STALE_CURATOR_HOURS), interval + timedelta(hours=24))
+                if row["live_edge"] >= now - grace:
                     continue
             except (ValueError, KeyError, TypeError):
                 pass

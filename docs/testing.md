@@ -612,11 +612,13 @@ oldest un-curated event is older than one window is now seeded a forward drain b
 added, and spends its dispatch cutting windows instead of running the turn whose read/commit
 agreement this file pins. A test here that wants the drain shape says so by feeding older stamps.
 
-`CURATOR_CATCHUP_PASSES` (`backend/config.py`, default 8) is a CADENCE bound and never was the
-entitlement guard: `_chain_permitted` is what refuses a free lane's next paid pass, and the chain
-dispatches `metered=False`, so raising the cadence moves `month_run_count` not at all while still
-costing the deployment's own model calls. `test_a_free_lanes_chain_...` in
-`backend/tests/test_agent_schedule_alerts.py` is the proof the entitlement did not move.
+The catch-up chain has no cadence bound, and the entitlement guard is still the only thing that
+refuses a lane's next paid pass: `_chain_permitted` answers it, the chain dispatches
+`metered=False`, and so an unbounded chain moves `month_run_count` not at all while still costing
+the deployment's own model calls. `test_a_scoped_run_on_the_connected_box_costs_the_platform_nothing`
+in `backend/tests/test_llm_provider.py` is the proof the entitlement did not move, and
+`test_catchup_passes_are_not_capped` in `backend/tests/test_agent_schedule_alerts.py` that the bound
+did not come back.
 The ladder prints grant, price and headroom for nine witness walls, so the proof is a table in the run
 output and not a match, and — via
 `test_a_wall_just_above_the_refusal_starts_a_pass_at_the_loader`, which dials a 395 s ceiling with the

@@ -96,27 +96,15 @@ services:
 
   worker:
     image: stash-backend:main-007347cc-pi
-    # Curator catch-up passes one lane may chain per day, at STAS-490's measured rate:
-    # 96 chained passes of a 570 s wall is about a 63% duty cycle of this box's own
-    # inference, competing with the operator's chat turns. The code default is 8, and
-    # `docker-compose.prod.yml` never declares it, so the number is this stack's alone.
-    environment:
-      CURATOR_CATCHUP_PASSES: "96"
 
   heavy-worker:
     image: stash-backend:main-007347cc-pi
-    # The same cadence the worker chain runs under; the beat and the lanes that execute
-    # the chain must read one number, not two.
-    environment:
-      CURATOR_CATCHUP_PASSES: "96"
 
   sync-worker:
     image: stash-backend:main-007347cc-pi
 
   beat:
     image: stash-backend:main-007347cc-pi
-    environment:
-      CURATOR_CATCHUP_PASSES: "96"
 
   frontend:
     image: stash-frontend:main-007347cc

@@ -311,6 +311,22 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Removed
 
+- The bound on how many catch-up passes a curator lane may chain is gone, and with it
+  `CURATOR_CATCHUP_PASSES`. It never bound what it was built to bound: at shipped defaults
+  it floors at 147 chained passes of a walled run, while the busiest developer wikis add
+  2-5 million characters a weekday and need 100-160 passes in one day, so the lane it
+  governed stayed permanently behind while every gate reported health. Raising it was
+  never available either — it is derived from `FREE_CURATOR_RUNS_PER_MONTH`, so widening
+  the cadence by that route would have repriced free-tier accounts. What remains is the
+  chain's own ending: another pass is queued only after one that succeeded, moved a
+  position forward, and left input waiting, and each hop re-answers `_chain_permitted`,
+  which is the entitlement. What a day may spend is therefore bounded by the endpoint it
+  dials — `CURATOR_DRAIN_MAX_CONCURRENT_TURNS` across the parts of a history drain,
+  `_MAX_CONCURRENT_SCOPES` inside one pass — and `_alert_stale_curators` reports a lane
+  that still falls behind. Two entries above describe the deleted number and are
+  superseded by this one: the `CURATOR_CATCHUP_PASSES (default 8)` knob under *Changed*,
+  and the per-day catch-up claim a resumed drain was said to spend.
+
 - The evals product is gone, following upstream's removal of it from the open-source repo. Traces and
   their annotation screen, intuitions, reward functions, the Evals UI, prompt optimization, and the
   workers that trained them are deleted outright rather than hidden behind a flag, and the MCP surface
@@ -938,6 +954,19 @@ everything before it is captured in git history (`git log`), not here.
   transcripts GUI-side, and moves sessions between projects. A project's
   opt-in only widens an opted-in user's material — a user's own opt-out stays
   the hard floor. Newly created projects start dark.
+
+- Developer wiki curation keeps up with busy accounts. A curator on a paid or
+  enterprise account now keeps making passes until it has read everything
+  waiting, so a large backlog clears in one run. Before, it stopped after 8
+  passes a day, and every other day got a single pass.
+
+- Developer wiki catch-up runs continue only when the previous batch stopped at
+  its input budget, not whenever new input arrived during the run. Scheduled
+  runs are no longer skipped when a worker starts before the scheduler releases
+  its lock, and the lock outlasts the run's own timeout. Checking for pending
+  input no longer hashes every pending document. Stale alerts give slow
+  schedules one full interval of grace, and first-pass page writes fit in a
+  single model response.
 
 - Shared developer wikis require an independent privacy review of each complete
   page before customer retrieval. Existing unreviewed pages are quarantined,

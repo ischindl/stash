@@ -149,14 +149,17 @@ Before starting:
   an account may **work** in a calendar month. It counts the runs that actually
   ran: a tick that stops at a gate — no model connected, nothing new to curate,
   the allowance already spent — consumes its clock slot and spends none of the
-  allowance. It also sets how far a backlog may
-  be chased: the catch-up ceiling is that allowance spread over the month that
-  funds it, floored at `CURATOR_CATCHUP_PASSES` (8 by default), so raising it is what lets a large backlog drain
-  faster. Those chase passes are not billed: the catch-up chain dispatches with
+  allowance. It sets nothing else, and in particular it does not say how far a
+  backlog may be chased: the catch-up chain carries NO bound on the number of
+  passes. A bound below what an account adds in a day leaves that account
+  permanently behind — the busiest developer wikis take 100-160 passes of a day —
+  and a bound derived from a monthly allowance cannot be raised into usefulness
+  without becoming a billing change. The chain therefore ends by itself: another
+  pass is queued only after one that succeeded, moved a position forward, and left
+  input waiting, and every hop re-asks `_chain_permitted`, which is the entitlement.
+  Those chase passes are not billed: the chain dispatches with
   `metered=False`, so its passes never raise the month's run count the beat and
-  the credit gate look at. At the default allowance of 10 the ceiling is exactly 8
-  passes (10 // 31 is 0, so the floor rules), while an allowance of 1000 gives about
-  32 unmetered passes per lane per 24 h — the monthly tally never sees them.
+  the credit gate look at.
   Metering that chain waits for the first paid tier. Only a lane the platform pays
   tokens for is metered at all: a curator dialling the local endpoint you connected
   runs unmetered, so its allowance is never spent and, with nothing charged, no
@@ -177,19 +180,12 @@ Before starting:
   moving the curator onto the customer's own endpoint, which takes it out of metering.
   On a box with no `STRIPE_SECRET_KEY` none of those three applies and none is needed:
   the allowance never refuses anything, so nothing is ever stamped `skipped_credits` and
-  no curator is frozen there. What is left to steer is how far a backlog is chased per
-  day — the catch-up bound named above, which `CURATOR_CATCHUP_PASSES` declares and `FREE_CURATOR_RUNS_PER_MONTH` still floors
-  even though it refuses nothing — and each curator's own run ceiling. Raising that
-  bound buys real model calls on your own spend, because the chase passes are unmetered.
-- `CURATOR_CATCHUP_PASSES` (default 8) is how many catch-up passes one curator lane may chain
-  per day: the ceiling a chain plans against and what one lane may claim per 24 h. It is a
-  CADENCE bound, not an entitlement — what a pass is metered at, and the `_chain_permitted`
-  refusal of a free lane's next paid pass, are untouched by it, so raising it cannot buy an
-  allowance. What it buys is inference on your own endpoint: passes of a 570 s wall are about
-  14.3 hours of one lane's model time per 16 passes, so 96 is roughly a 63% duty cycle of that
-  box, and one lane's arithmetic ceiling is near 147 passes a day. The founder stack declares
-  96 for its three celery lanes in `docker-compose.founder.yml`, beside the pin, precisely so
-  no self-hoster inherits it; the published compose files never mention it.
+  no curator is frozen there. What is left to steer is each curator's own run ceiling.
+  Nothing puts a number on how many chase passes a day runs, so what bounds one is the
+  endpoint itself: `CURATOR_DRAIN_MAX_CONCURRENT_TURNS` for the parts of a history drain
+  and `_MAX_CONCURRENT_SCOPES` inside a single pass. Every chase pass is a real model call
+  on your own spend, which is why the watchdog, not a counter, is what reports a lane that
+  still fell behind.
 - `AGENT_TURN_TIMEOUT_SECONDS` (default 600) is the *default* run ceiling: how
   many seconds one curator run may take before it is cut off and its lane freed.
   A ceiling is a property of a curator, not of the process — Settings → Curators
@@ -295,11 +291,10 @@ Before starting:
   A lane that is less than one window behind keeps the plain one-pass watermark path, and says so
   in one INFO line naming the instant it measured and the threshold it failed, so a lane that
   stayed put reads as a decision rather than as a stall. Entering drain mode this way changes no
-  bound: a day is still `CURATOR_CATCHUP_PASSES` passes per lane and `_chain_permitted`'s cost
-  refusal still stops the chain, and the seeding tick itself charges exactly one run. Raising
-  `CURATOR_CATCHUP_PASSES` raises what a day may spend, not what a day gets for free: every pass it
-  admits is a real model call billed on the operator's own endpoint and key, which is why the bound
-  is a number an operator sets deliberately rather than one a lane raises when it falls behind.
+  rule: `_chain_permitted`'s cost refusal still stops the chain, the seeding tick itself charges
+  exactly one run, and the passes the chain then queues are the same unmetered chase passes the
+  un-parted path queues — real model calls billed on the operator's own endpoint and key,
+  bounded by that endpoint's concurrency rather than by a per-day count.
 - The scoped (developer-platform) lane reads its backlog from the newest end backwards, so a
   fresh upload is not queued behind the past. Its run works one **head cell** first — the fresh
   ground above the seam it captured when the run opened — and then descends through cells of

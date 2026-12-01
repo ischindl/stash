@@ -6,6 +6,7 @@ These tests pin the two alert paths that prevent a repeat: per-run failure
 alerts, and the daily stale-watermark watchdog.
 """
 
+import json
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -274,11 +275,10 @@ async def test_successful_but_backlogged_curator_still_alerts(client, pool, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["progress", "caught_up", "no_progress", "paused", "exhausted", "failed", "free"]
+    "mode",
+    ["progress", "caught_up", "drained", "no_progress", "paused", "failed", "free"],
 )
-async def test_scoped_curator_catchup_is_bounded_and_requires_progress(
-    client, pool, monkeypatch, mode
-):
+async def test_scoped_curator_catchup_requires_progress(client, pool, monkeypatch, mode):
     from backend.services import billing_service, scoped_curation_service
 
     user_id = await _register(client)
@@ -289,13 +289,20 @@ async def test_scoped_curator_catchup_is_bounded_and_requires_progress(
     through = started if mode == "caught_up" else before + timedelta(hours=1)
     if mode == "no_progress":
         through = before
+    # A batch that stopped at its input budget leaves a cursor; one that drained
+    # everything up to its start leaves it empty.
+    cursor = {} if mode in ("caught_up", "drained") else {"since": through.isoformat()}
     await pool.execute(
-        "UPDATE agents SET curated_through=$2,run_mode=$3,last_run_outcome=$4 WHERE id=$1",
+        "UPDATE agents SET curated_through=$2,run_mode=$3,last_run_outcome=$4,"
+        "curation_cursor=$5 WHERE id=$1",
         agent["id"],
         through,
         "chat" if mode == "paused" else "scheduled",
         "failed" if mode == "failed" else "ran",
+        cursor,
     )
+    if mode == "no_progress":
+        agent = {**agent, "curation_cursor": cursor}
 
     async def workspace(_):
         return {"id": uuid.uuid4()}
@@ -317,7 +324,7 @@ async def test_scoped_curator_catchup_is_bounded_and_requires_progress(
     monkeypatch.setattr(
         agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
     )
-    await agent_schedules._queue_curator_catchup(agent, started, 0 if mode == "exhausted" else 2)
+    await agent_schedules._queue_curator_catchup(agent, started)
     if mode == "progress":
         assert queued == [
             {
@@ -325,7 +332,6 @@ async def test_scoped_curator_catchup_is_bounded_and_requires_progress(
                 "kwargs": {
                     "metered": False,
                     "platform_initiated": True,
-                    "catchup_remaining": 1,
                     "catchup": True,
                 },
                 "countdown": 15,
@@ -791,11 +797,14 @@ async def test_the_chain_permission_line_names_both_answers_and_the_decision(
     started = datetime.now(UTC)
     # The chain continues from a successful, advancing batch, so the lane is seeded that
     # way; `agent` keeps the pre-update watermark, which is what makes the advance progress.
+    # The cursor carries an unread slot because the chain refuses a batch that drained
+    # everything up to its own watermark, and an empty cursor is that batch.
     await pool.execute(
-        "UPDATE agents SET curated_through=$2, run_mode='scheduled', last_run_outcome='ran' "
-        "WHERE id=$1",
+        "UPDATE agents SET curated_through=$2, run_mode='scheduled', last_run_outcome='ran', "
+        "curation_cursor=$3::jsonb WHERE id=$1",
         agent["id"],
         started + timedelta(milliseconds=1),
+        json.dumps({"since": "unread"}),
     )
     metered = endpoint == "platform"
 
@@ -816,7 +825,7 @@ async def test_the_chain_permission_line_names_both_answers_and_the_decision(
         agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
     )
     with caplog.at_level(logging.INFO, logger="backend.tasks.agent_schedules"):
-        await agent_schedules._queue_curator_catchup(agent, started, 2, workspace=None)
+        await agent_schedules._queue_curator_catchup(agent, started, workspace=None)
 
     lines = [
         record.getMessage()
@@ -848,6 +857,27 @@ async def test_weekly_curator_is_not_stale_before_its_next_scheduled_run(client,
 
 
 @pytest.mark.asyncio
+async def test_partly_drained_weekly_curator_waits_for_its_next_run(client, pool, monkeypatch):
+    user_id = await _register(client)
+    agent = await _make_curator(user_id, curated_hours_ago=5 * 24, last_run_error=None)
+    await pool.execute(
+        "UPDATE agents SET last_run_outcome='ran',schedule_cron='0 0 * * 0',"
+        "last_run_at=now()-interval '1 day' WHERE id=$1",
+        agent["id"],
+    )
+    await memory_service.push_event(
+        user_id, "test", "user_message", "pending", user_id, f"sess-{uuid.uuid4()}"
+    )
+    sent = _capture_alerts(monkeypatch)
+    assert await agent_schedules._alert_stale_curators() == 0
+    await pool.execute(
+        "UPDATE agents SET curated_through=now()-interval '9 days' WHERE id=$1", agent["id"]
+    )
+    assert await agent_schedules._alert_stale_curators() == 1
+    assert "backlog remains after a successful batch" in sent[0]
+
+
+@pytest.mark.asyncio
 async def test_failed_without_message_is_not_reported_as_stuck(client, pool, monkeypatch):
     user_id = await _register(client)
     agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
@@ -859,26 +889,6 @@ async def test_failed_without_message_is_not_reported_as_stuck(client, pool, mon
     assert await agent_schedules._alert_stale_curators() == 1
     assert "last run failed without an error message" in sent[0]
     assert "never resolved" not in sent[0]
-
-
-@pytest.mark.asyncio
-async def test_catchup_budget_is_atomic_shared_and_expires_after_24_hours(client, pool):
-    import asyncio
-
-    user_id = await _register(client)
-    agent = await agent_service.get_or_create_curator(user_id)
-    claims = await asyncio.gather(*(agent_service.claim_catchup(agent["id"], 7) for _ in range(20)))
-    assert sum(claims) == 7
-    # Starting other manual/scheduled/first-day runs cannot reset this allowance.
-    await agent_service.mark_run(agent["id"])
-    await agent_service.mark_run(agent["id"], metered=False)
-    assert not await agent_service.claim_catchup(agent["id"], 7)
-    await pool.execute(
-        "UPDATE agents SET catchup_window_started=now()-interval '25 hours' WHERE id=$1",
-        agent["id"],
-    )
-    assert await agent_service.claim_catchup(agent["id"], 7)
-    assert await pool.fetchval("SELECT catchup_runs FROM agents WHERE id=$1", agent["id"]) == 1
 
 
 @pytest.mark.asyncio
@@ -928,10 +938,12 @@ async def test_catchup_uses_pending_input_not_outer_task_start_time(client, pool
     agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
     agent = await agent_service.get_agent_by_id(agent["id"])
     started = datetime.now(UTC)
+    through = started + timedelta(milliseconds=1)
     await pool.execute(
-        "UPDATE agents SET curated_through=$2,last_run_outcome='ran' WHERE id=$1",
+        "UPDATE agents SET curated_through=$2,last_run_outcome='ran',curation_cursor=$3 WHERE id=$1",
         agent["id"],
-        started + timedelta(milliseconds=1),
+        through,
+        {"since": through.isoformat()},
     )
 
     async def yes(*args):
@@ -945,21 +957,23 @@ async def test_catchup_uses_pending_input_not_outer_task_start_time(client, pool
     monkeypatch.setattr(
         agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
     )
-    await agent_schedules._queue_curator_catchup(agent, started, 2, workspace={"id": uuid.uuid4()})
+    await agent_schedules._queue_curator_catchup(agent, started, workspace={"id": uuid.uuid4()})
     assert len(queued) == 1
 
 
 @pytest.mark.asyncio
-async def test_exhausted_shared_catchup_allowance_never_starts_model(
-    client, pool, monkeypatch, sprite_exec
-):
+async def test_catchup_passes_are_not_capped(client, pool, monkeypatch, fake_redis):
+    """A backlog needing far more than a day's worth of passes keeps going.
+
+    The bound is gone, so the only thing that ends the chain is a pass that stops
+    moving the position; 200 passes of one second each is what that takes here, and
+    no number of them is refused for being many.
+    """
     from backend.services import billing_service, scoped_curation_service
 
     user_id = await _register(client)
-    agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error="Earlier error")
-    await pool.execute(
-        "UPDATE agents SET catchup_window_started=now(),catchup_runs=7 WHERE id=$1", agent["id"]
-    )
+    agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
+    backlog = 200
 
     async def workspace(_):
         return {"id": uuid.uuid4()}
@@ -967,18 +981,37 @@ async def test_exhausted_shared_catchup_allowance_never_starts_model(
     async def yes(*args, **kwargs):
         return True
 
-    async def forbidden(*args, **kwargs):
-        pytest.fail("Exhausted catch-up budget must stop before execution")
+    async def pending(*args):
+        return backlog > 0
+
+    async def turn(current, stamp, ws, read, *args, **kwargs):
+        nonlocal backlog
+        backlog -= 1
+        through = current["curated_through"] + timedelta(seconds=1)
+        await pool.execute(
+            "UPDATE agents SET curated_through=$2,curation_cursor=$3 WHERE id=$1",
+            current["id"],
+            through,
+            {"since": through.isoformat()} if backlog else {},
+        )
 
     monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", workspace)
     monkeypatch.setattr(scoped_curation_service, "require_run_auth", yes)
     monkeypatch.setattr(billing_service, "is_pro", yes)
-    monkeypatch.setattr(agent_schedules, "_pending_input", yes)
-    monkeypatch.setattr(agent_schedules, "_run_turn", forbidden)
-    before = await agent_service.get_agent_by_id(agent["id"])
-    await agent_schedules._run_curator_now(agent["id"], metered=False, catchup=True)
-    after = await agent_service.get_agent_by_id(agent["id"])
-    assert after == before
+    monkeypatch.setattr(agent_schedules, "_pending_input", pending)
+    monkeypatch.setattr(agent_schedules, "_run_turn", turn)
+    queued = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
+    )
+    await agent_schedules._run_curator_now(agent["id"], metered=False)
+    passes = 1
+    while queued:
+        task = queued.pop(0)
+        assert "catchup_remaining" not in task["kwargs"]
+        await agent_schedules._run_curator_now(uuid.UUID(task["args"][0]), **task["kwargs"])
+        passes += 1
+    assert passes == 200 and backlog == 0
 
 
 @pytest.mark.asyncio
@@ -1009,160 +1042,6 @@ async def test_refunds_do_not_change_an_old_month_counter(client, pool, reason):
     assert await pool.fetchval("SELECT month_run_count FROM agents WHERE id=$1", agent["id"]) == 3
 
 
-# ---------------------------------------------------------------------------
-# STAS-376: the catch-up cadence ceiling is derived from the curator allowance,
-# and an allowance-blocked lane is reported instead of reading as healthy.
-# ---------------------------------------------------------------------------
-
-
-def test_the_catchup_ceiling_is_the_floor_at_default_settings():
-    """The bug being closed lives only in deployments that raise their own
-    allowance, so the regression that must be impossible is a default install
-    drifting by even one run."""
-    assert agent_schedules.curator_catchup_pass_ceiling() == settings.CURATOR_CATCHUP_PASSES
-
-
-def test_a_declared_cadence_is_the_deployments_own_number(monkeypatch):
-    """The bound became a deployment setting, so both terms of it must answer.
-
-    A stack that declares 96 gets 96, the month's allowance still wins over a declared
-    cadence once it is wide enough to, and neither of those touches what a run is metered
-    at -- `test_a_free_lanes_chain_refuses...` next to this one is what proves the
-    entitlement itself never moved.
-    """
-    monkeypatch.setattr(settings, "CURATOR_CATCHUP_PASSES", 96)
-    monkeypatch.setattr(settings, "FREE_CURATOR_RUNS_PER_MONTH", 10)
-    assert agent_schedules.curator_catchup_pass_ceiling() == 96
-    monkeypatch.setattr(settings, "FREE_CURATOR_RUNS_PER_MONTH", 3411)
-    assert agent_schedules.curator_catchup_pass_ceiling() == 3411 // 31
-
-
-@pytest.mark.asyncio
-async def test_catchup_bound_a_lane_claims_tracks_the_allowance_not_the_constant(
-    client, pool, monkeypatch
-):
-    """Raising the month's curator allowance widens the catch-up bound, and the
-    bound a pass actually *claims* is the widened one.
-
-    The claim is the assertion that matters: a pass that planned 10 but claimed 7
-    would still stop at 7, which is the bug. The constant would allow only 7
-    attempts, so a limit of 9 is only reachable through the entitlement.
-    """
-    from backend.services import billing_service, scoped_curation_service
-
-    user_id = await _register(client)
-    agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
-    await pool.execute("UPDATE agents SET run_mode='scheduled' WHERE id=$1", agent["id"])
-    agent = await agent_service.get_agent_by_id(agent["id"])
-
-    async def yes(*args, **kwargs):
-        return True
-
-    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", lambda _a: {"id": None})
-    monkeypatch.setattr(scoped_curation_service, "require_run_auth", yes)
-    monkeypatch.setattr(billing_service, "is_pro", yes)
-    monkeypatch.setattr(agent_schedules, "_pending_input", yes)
-    # Stop the pass at the claim so nothing runs: returning False is the real
-    # "allowance spent" outcome and takes the function straight to its return.
-    claim = AsyncMock(return_value=False)
-    monkeypatch.setattr(agent_service, "claim_catchup", claim)
-
-    await agent_schedules._run_curator_locked(
-        agent, {"id": uuid.uuid4()}, False, False, None, True, True
-    )
-    assert claim.await_args.args[1] == settings.CURATOR_CATCHUP_PASSES - 1
-
-    monkeypatch.setattr(settings, "FREE_CURATOR_RUNS_PER_MONTH", 310)
-    assert agent_schedules.curator_catchup_pass_ceiling() == 10
-    await agent_schedules._run_curator_locked(
-        agent, {"id": uuid.uuid4()}, False, False, None, True, True
-    )
-    assert claim.await_args.args[1] == 10 - 1
-
-
-@pytest.mark.asyncio
-async def test_a_chain_started_under_a_raised_allowance_queues_the_wider_budget(
-    client, pool, monkeypatch
-):
-    """The queued dispatch carries the entitlement's budget, so the chain is
-    planned against the allowance the operator declared rather than the floor."""
-    from backend.services import billing_service, scoped_curation_service
-
-    user_id = await _register(client)
-    agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
-    started = datetime.now(UTC)
-    # A catch-up chain only continues from a successful, advancing batch, so the
-    # lane is seeded that way before the dispatch is attempted. `agent` keeps its
-    # pre-update watermark: the advance is what the chain reads as progress.
-    await pool.execute(
-        "UPDATE agents SET curated_through=$2, run_mode='scheduled', last_run_outcome='ran' "
-        "WHERE id=$1",
-        agent["id"],
-        started,
-    )
-
-    async def yes(*args, **kwargs):
-        return True
-
-    async def workspace(_agent):
-        return {"id": None}
-
-    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", workspace)
-    monkeypatch.setattr(billing_service, "is_pro", yes)
-    monkeypatch.setattr(agent_schedules, "_pending_input", yes)
-    # A scoped lane's cost answer is only resolvable with the backend key it spends.
-    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-test-key")
-    queued = []
-    monkeypatch.setattr(
-        agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
-    )
-
-    monkeypatch.setattr(settings, "FREE_CURATOR_RUNS_PER_MONTH", 310)
-    await agent_schedules._queue_curator_catchup(
-        agent, started, agent_schedules.curator_catchup_pass_ceiling() - 1
-    )
-    # The chain start hands over ceiling - 1 and each dispatch reserves one for
-    # itself, so a raised allowance plans 8 further passes where the constant
-    # plans 6. The floor value is asserted in the same test so a drift in either
-    # direction fails.
-    assert queued == [
-        {
-            "args": [str(agent["id"])],
-            "kwargs": {
-                "metered": False,
-                "platform_initiated": True,
-                "catchup_remaining": 8,
-                "catchup": True,
-            },
-            "countdown": 15,
-        }
-    ]
-
-    queued.clear()
-    monkeypatch.setattr(settings, "FREE_CURATOR_RUNS_PER_MONTH", 10)
-    await agent_schedules._queue_curator_catchup(
-        agent, started, agent_schedules.curator_catchup_pass_ceiling() - 1
-    )
-    assert queued == [
-        {
-            "args": [str(agent["id"])],
-            "kwargs": {
-                "metered": False,
-                "platform_initiated": True,
-                "catchup_remaining": 6,
-                "catchup": True,
-            },
-            "countdown": 15,
-        }
-    ]
-
-
-# The catch-up chain that continues: switched on, its last run resolved `ran`, a
-# checkpoint on the row, the lane advanced past the watermark its dispatch carried,
-# a pass the platform is not paying for, and input still pending. Each case below
-# spoils exactly one of those facts, so the token it must print is the fact it spoiled.
-# A lost workspace is not among them: what admits a chained pass is what the pass COSTS
-# (`_chain_permitted`), and a lane with no workspace is simply an unmetered one.
 _CHAIN_CONTINUES = {
     "guard": "",
     "column": None,
@@ -1214,11 +1093,14 @@ async def test_a_catch_up_chain_that_stops_names_the_condition_that_stopped_it(
     user_id = await _register(client)
     agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
     started = datetime.now(UTC)
+    # The seed is a lane the chain would continue: an advanced watermark AND a cursor with
+    # an unread slot, so the only thing each case below can trip is its own guard.
     await pool.execute(
-        "UPDATE agents SET curated_through=$2, run_mode='scheduled', last_run_outcome='ran'"
-        " WHERE id=$1",
+        "UPDATE agents SET curated_through=$2, run_mode='scheduled', last_run_outcome='ran',"
+        " curation_cursor=$3::jsonb WHERE id=$1",
         agent["id"],
         started,
+        json.dumps({"since": "unread"}),
     )
     if case["column"] is not None:
         await pool.execute(
@@ -1255,7 +1137,7 @@ async def test_a_catch_up_chain_that_stops_names_the_condition_that_stopped_it(
     )
 
     with caplog.at_level(logging.INFO, logger="backend.tasks.agent_schedules"):
-        await agent_schedules._queue_curator_catchup(carried, started, 5)
+        await agent_schedules._queue_curator_catchup(carried, started)
 
     assert queued == [], "a stopped chain must not queue another paid pass"
     stopped = [
@@ -1268,49 +1150,11 @@ async def test_a_catch_up_chain_that_stops_names_the_condition_that_stopped_it(
     assert str(agent["id"]) in stopped[0]
 
 
-@pytest.mark.asyncio
-async def test_a_chain_that_ran_out_of_passes_says_that_instead_of_a_guard(
-    client: AsyncClient, pool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-):
-    """The exhausted bound is the one stop that was already loud, and it stays the
-    only one at WARNING: it is the case where input is still pending and nothing
-    will re-queue the lane until the next scheduled tick. Naming it with a `guard=`
-    token too would collapse the two readings this card exists to separate.
-    """
-    from backend.services import billing_service, scoped_curation_service
-
-    user_id = await _register(client)
-    agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
-    started = datetime.now(UTC)
-    await pool.execute(
-        "UPDATE agents SET curated_through=$2, run_mode='scheduled', last_run_outcome='ran'"
-        " WHERE id=$1",
-        agent["id"],
-        started,
-    )
-
-    async def yes(*args, **kwargs):
-        return True
-
-    async def workspace(_agent):
-        return {"id": None}
-
-    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", workspace)
-    monkeypatch.setattr(billing_service, "is_pro", yes)
-    monkeypatch.setattr(agent_schedules, "_pending_input", yes)
-    # The lane reaches the cost gate, and a scoped lane's answer needs the key it spends.
-    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-test-key")
-    queued = []
-    monkeypatch.setattr(
-        agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
-    )
-
-    with caplog.at_level(logging.INFO, logger="backend.tasks.agent_schedules"):
-        await agent_schedules._queue_curator_catchup(agent, started, 0)
-
-    assert queued == []
-    assert "exhausted" in caplog.text
-    assert "guard=" not in caplog.text
+# ---------------------------------------------------------------------------
+# STAS-376: an allowance-blocked lane is reported instead of reading as
+# healthy. Its other half -- a ceiling on the number of catch-up passes --
+# was deleted with upstream's #1297, which removes the cap outright.
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -1628,7 +1472,7 @@ async def test_a_bare_part_claim_is_not_the_progress_that_rearms_a_chain(
     ), "the fixture moved a committed edge, which is not the shape under test"
 
     await agent_schedules._queue_curator_catchup(
-        before, datetime.now(UTC), 2, drained=True, after_ceiling=True
+        before, datetime.now(UTC), drained=True, after_ceiling=True
     )
     assert queued == [], "a bare claim re-armed the chain"
     assert any("guard=no_progress" in r.getMessage() for r in caplog.records), (
@@ -1642,12 +1486,10 @@ async def test_a_cut_part_with_a_sibling_committed_edge_continues_the_chain(
 ):
     """The other side of that gate, and the case the founder lanes were denied: the cut part
     committed nothing itself, but its SIBLING committed an edge while the cut turn ran. The
-    drain moved, so the chain continues, and the pass it dispatches is a catch-up pass whose
-    durable per-day claim is what turns `catchup_runs` from 1 into 2.
-
-    `catchup_runs` is the number that was stuck at 1 on all four lanes, so the re-armed
-    dispatch is executed as its worker would execute it rather than only inspected: the
-    counter moving is the evidence that the chain really resumed and not merely spoke.
+    drain moved, so the chain continues, and the pass it dispatches is the catch-up pass that
+    was owed. The dispatch is executed as its worker would execute it rather than only
+    inspected: the resumed run resolving its own row and keeping the plan it was resuming is
+    the evidence that the chain really continued and not merely spoke.
     """
     import logging
 
@@ -1661,17 +1503,12 @@ async def test_a_cut_part_with_a_sibling_committed_edge_continues_the_chain(
     agent_id = agent["id"]
     cursor, ids = _cut_cursor(HISTORICAL, 24, 2, max_open=4)
     await _seed_drain(pool, agent_id, curation_service.drain_derived_through(cursor), cursor)
-    await pool.execute(
-        "UPDATE agents SET catchup_runs = 1, catchup_window_started = now() WHERE id = $1",
-        agent_id,
-    )
     queued = _chain_stubs(monkeypatch)
     # The resumed pass plans and coordinates; it spends no turn of its own. The parts it
     # hands off are recorded here rather than executed, exactly as the two tests above
     # record the chain's own dispatches.
     monkeypatch.setattr(agent_schedules.run_curator_part, "apply_async", lambda *a, **k: None)
     before = await agent_service.get_agent_by_id(agent_id)
-    assert await pool.fetchval("SELECT catchup_runs FROM agents WHERE id = $1", agent_id) == 1
 
     # The sibling's commit: its slot now carries the edge a turn would have left there.
     committed = curation_service.slot_instant(cursor["parts"][ids[1]], "to")
@@ -1685,27 +1522,24 @@ async def test_a_cut_part_with_a_sibling_committed_edge_continues_the_chain(
     assert curation_service.drain_newest_edge(moved["drain_cursor"] or {}) == committed
 
     await agent_schedules._queue_curator_catchup(
-        before, datetime.now(UTC), 2, drained=True, after_ceiling=True
+        before, datetime.now(UTC), drained=True, after_ceiling=True
     )
     assert len(queued) == 1, queued
     dispatch = queued[0]["kwargs"]
-    assert dispatch["catchup"] is True and dispatch["catchup_remaining"] >= 1, (
-        "the re-arm dispatched an ordinary run, which spends no per-day claim"
-    )
+    assert dispatch["catchup"] is True, "the re-arm dispatched an ordinary run, not a catch-up"
 
     await agent_schedules._run_curator_now(
         agent_id,
         metered=dispatch["metered"],
-        catchup_remaining=dispatch["catchup_remaining"],
         catchup=True,
         platform_initiated=True,
     )
     row = await pool.fetchrow(
-        "SELECT catchup_runs, drain_through, drain_cursor FROM agents WHERE id = $1", agent_id
+        "SELECT last_run_outcome, drain_through, drain_cursor FROM agents WHERE id = $1", agent_id
     )
-    assert row["catchup_runs"] == 2, (
-        "the chain spoke but the day's claim was never spent: this is the number that sat"
-        " at 1 on every founder lane while its backlog grew"
+    assert row["last_run_outcome"] == "ran", (
+        "the chain spoke but the resumed pass never resolved its own row, which is the"
+        " shape that left every founder lane at `failed` while its backlog grew"
     )
     assert row["drain_cursor"]["parts"], "the resumed run retired the plan it was resuming"
 
@@ -1735,7 +1569,7 @@ async def test_a_cut_part_with_no_commit_anywhere_still_halts_at_no_progress(
 
     before = await agent_service.get_agent_by_id(agent_id)
     await agent_schedules._queue_curator_catchup(
-        before, datetime.now(UTC), 2, drained=True, after_ceiling=True
+        before, datetime.now(UTC), drained=True, after_ceiling=True
     )
     assert queued == [], "a cut that followed no commit anywhere re-armed the chain"
     halt = [r.getMessage() for r in caplog.records if "guard=no_progress" in r.getMessage()]
@@ -1842,4 +1676,102 @@ async def test_the_beat_tick_that_seeds_a_drain_charges_itself_once_and_runs_no_
     assert row["last_run_outcome"] == "ran", (
         "the seeded tick did not resolve its own row: a `started` outcome left behind is the "
         "orphan this file's whole existence is about"
+    )
+
+
+@pytest.mark.asyncio
+async def test_due_scoped_run_is_queued_after_the_scheduler_releases_its_lock(
+    client, pool, monkeypatch, fake_redis
+):
+    from backend.services import scoped_curation_service, sprite_agent_service
+
+    user_id = await _register(client)
+    agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
+    await pool.execute(
+        "UPDATE agents SET schedule_cron='* * * * *',last_run_at=now()-interval '5 minutes' WHERE id=$1",
+        agent["id"],
+    )
+
+    async def workspace(_):
+        return {"id": uuid.uuid4()}
+
+    async def yes(*args, **kwargs):
+        return True
+
+    async def funded(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", workspace)
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", funded)
+    monkeypatch.setattr(agent_schedules, "_pending_input", yes)
+    events = []
+    release = sprite_agent_service._TurnLock.__aexit__
+
+    async def tracked_release(self, *exc):
+        await release(self, *exc)
+        events.append("released")
+
+    monkeypatch.setattr(sprite_agent_service._TurnLock, "__aexit__", tracked_release)
+    monkeypatch.setattr(
+        agent_schedules.run_scheduled_agent,
+        "delay",
+        lambda *args, **kwargs: events.append("queued"),
+    )
+    assert await agent_schedules._run_due() == 1
+    # The worker takes the same lock, so it must be free once the task is queued.
+    assert events == ["released", "queued"]
+    assert await fake_redis.get(f"scoped-curator-{agent['id']}") is None
+
+
+@pytest.mark.asyncio
+async def test_the_curator_fence_outlives_the_run_it_bounds(client, pool, fake_redis):
+    """Upstream's #1297 guarantee, asked of the fence this lane actually holds.
+
+    Upstream bounds the lock off `AGENT_TURN_TIMEOUT_SECONDS` under the key
+    `agent-turn:scoped-curator-<id>`. Neither term survives here: this lane never reads
+    that setting -- its ceiling is `turn_ceiling_seconds(agent)`, the same number its own
+    wall is cut from -- and that key is the chat-session namespace the STAS-423/456 split
+    exists to keep agent-run fences out of. The guarantee is kept, and it is the stronger
+    of the two: the fence outlives the wall by the commit reserve, so the fence cannot open
+    while the run that it bounds is still writing its commit.
+    """
+    from backend.services import agent_service, sprite_agent_service
+
+    user_id = await _register(client)
+    agent = await agent_service.get_or_create_curator(user_id)
+    lock = agent_schedules._run_lock(agent, {"id": uuid.uuid4()})
+    async with lock:
+        ttl = await sprite_agent_service._get_redis().ttl(f"scoped-curator-{agent['id']}")
+    ceiling = agent_service.turn_ceiling_seconds(agent)
+    assert ttl == ceiling
+    assert ttl > ceiling - agent_service.RUN_COMMIT_RESERVE_SECONDS
+    assert await fake_redis.ttl(f"scoped-curator-{agent['id']}") == -2
+
+
+@pytest.mark.asyncio
+async def test_personal_curator_turn_conflict_is_not_reported_as_busy(
+    client, pool, monkeypatch, fake_redis
+):
+    """A turn conflict INSIDE the run resolves as a failed pass, never as a designed skip.
+
+    Upstream's version asserted the exception escaped the dispatch. It does not here: the
+    fence handler in `_run_curator_now` swallows a `TurnInProgress` on purpose, because the
+    dispatch that never held the fence must not overwrite the state of the run that does.
+    What both trees agree on is the row — a conflict raised by the run's own session lock
+    is a failure the operator reads, not one of the skips that stay quiet.
+    """
+    from backend.services import sprite_agent_service
+
+    user_id = await _register(client)
+    agent = await agent_service.get_or_create_curator(user_id)
+
+    async def conflict(*args, **kwargs):
+        raise sprite_agent_service.TurnInProgress
+
+    monkeypatch.setattr(sprite_agent_service, "run_scheduled", conflict)
+    await agent_schedules._run_curator_now(agent["id"])
+    current = await agent_service.get_agent_by_id(agent["id"])
+    assert current["last_run_outcome"] == "failed"
+    assert current["month_run_count"] == 0, (
+        "a pass that started and lost its session lock neither earns nor refunds a credit"
     )

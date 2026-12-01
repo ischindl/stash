@@ -1420,6 +1420,12 @@ async def test_successful_scoped_batches_queue_and_drain_without_skipping_privat
     # A small event limit must split the real input rather than moving the
     # watermark over unseen data. One dispatch now drains every slice it can.
     await agent_schedules._run_curator_now(UUID(agent["id"]), metered=False)
+    passes = 1
+    while queued:
+        task = queued.pop(0)
+        await agent_schedules._run_curator_now(UUID(task["args"][0]), **task["kwargs"])
+        passes += 1
+        assert passes <= len(inputs)
     current = await agent_service.get_agent_by_id(UUID(agent["id"]))
     latest_input = await pool.fetchval(
         "SELECT max(created_at) FROM history_events WHERE owner_user_id=$1 "
@@ -2505,9 +2511,6 @@ async def test_a_ceiling_cut_hands_its_unfinished_backlog_to_the_next_catchup_pa
     assert dispatch["kwargs"] == {
         "metered": False,
         "platform_initiated": True,
-        # Two passes of the chain are already spent: the one that just ran, and the
-        # hand-off this dispatch is.
-        "catchup_remaining": agent_schedules.curator_catchup_pass_ceiling() - 2,
         "catchup": True,
     }
 
@@ -2608,51 +2611,6 @@ async def test_a_full_history_scoped_backfill_reads_from_before_its_watermark(
 
     await agent_schedules._run_curator_now(UUID(agent["id"]), full_history=True, metered=False)
     assert set(read) == set(drained), "the backfill read from its watermark and so read nothing"
-
-
-@pytest.mark.asyncio
-async def test_an_exhausted_catchup_bound_names_the_backlog_it_left_behind(
-    dataset, pool, monkeypatch, caplog
-):
-    """The bound that stops a chain while input is still pending used to be silent."""
-    from backend.services import agent_service, billing_service, scoped_curation_service
-    from backend.tasks import agent_schedules
-
-    async def entitled(_):
-        return True
-
-    monkeypatch.setattr(billing_service, "is_pro", entitled)
-    # A scoped lane spends the backend's own key, and the chain asks whether that key exists
-    # before it answers what the next pass costs.
-    monkeypatch.setattr(curation.settings, "ANTHROPIC_API_KEY", "sk-ant-test-key")
-    agent = await agent_service.get_or_create_curator(dataset.owner, wiki="external")
-    await pool.execute(
-        "UPDATE agents SET curated_through=now() - interval '1 day' WHERE id=$1",
-        UUID(agent["id"]),
-    )
-    current = await agent_service.get_agent_by_id(UUID(agent["id"]))
-    # The pair this run started from, which is the half the progress gate compares.
-    started_from = {**current, "curated_through": None, "curation_cursor": {}}
-    workspace = await scoped_curation_service.workspace_for_agent(current)
-    queued = []
-    monkeypatch.setattr(
-        agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
-    )
-
-    with caplog.at_level(logging.WARNING):
-        await agent_schedules._queue_curator_catchup(
-            started_from, datetime.now(UTC), 0, workspace=workspace, after_ceiling=True
-        )
-
-    assert queued == []
-    warned = [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == "backend.tasks.agent_schedules" and record.levelno == logging.WARNING
-    ]
-    assert any(
-        str(agent["id"]) in message and "input still pending" in message for message in warned
-    )
 
 
 @pytest.mark.asyncio

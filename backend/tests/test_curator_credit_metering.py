@@ -506,7 +506,7 @@ async def test_a_box_run_on_a_paused_curator_works_unmetered_and_a_platform_pass
     monkeypatch.setattr(alert_service, "alerts_enabled", lambda: False)
 
     # The user's own run: unmetered, and it must actually run.
-    await agent_schedules._run_curator_locked(agent, None, False, False, 0, False, False)
+    await agent_schedules._run_curator_locked(agent, None, False, False, False, False)
     assert (await _row(curator["id"]))["last_run_outcome"] == "ran"
 
     # The platform's pass over the same switched-off curator: still declines, and
@@ -515,7 +515,7 @@ async def test_a_box_run_on_a_paused_curator_works_unmetered_and_a_platform_pass
         "UPDATE agents SET last_run_outcome = NULL, last_run_error = NULL WHERE id = $1",
         curator["id"],
     )
-    await agent_schedules._run_curator_locked(agent, None, False, False, 0, False, True)
+    await agent_schedules._run_curator_locked(agent, None, False, False, False, True)
     assert (await _row(curator["id"]))["last_run_outcome"] is None
 
 
@@ -531,7 +531,6 @@ _REACHES_EVERY_GATE = {
     "catchup": False,
     "is_pro": True,
     "pending_input": True,
-    "claim_granted": True,
 }
 
 DECLINING = [
@@ -540,10 +539,6 @@ DECLINING = [
     pytest.param(
         {"guard": "no_pending_input", "catchup": True, "pending_input": False},
         id="no_pending_input",
-    ),
-    pytest.param(
-        {"guard": "catchup_ceiling", "catchup": True, "claim_granted": False},
-        id="catchup_ceiling",
     ),
 ]
 
@@ -596,11 +591,10 @@ async def test_a_curator_pass_that_declines_names_the_guard_that_declined_it(
     monkeypatch.setattr(scoped_curation_service, "require_run_auth", yes)
     monkeypatch.setattr(billing_service, "is_pro", yes if case["is_pro"] else no)
     monkeypatch.setattr(agent_schedules, "_pending_input", yes if case["pending_input"] else no)
-    monkeypatch.setattr(agent_service, "claim_catchup", yes if case["claim_granted"] else no)
 
     with caplog.at_level(logging.INFO, logger="backend.tasks.agent_schedules"):
         await agent_schedules._run_curator_locked(
-            agent, workspace, False, False, 0, case["catchup"], True
+            agent, workspace, False, False, case["catchup"], True
         )
 
     declined = [

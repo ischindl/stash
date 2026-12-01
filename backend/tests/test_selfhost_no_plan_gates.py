@@ -25,6 +25,7 @@ Verified by mutation, not by assertion count: with Step 1's guard removed from
 `is_pro`, tests 1, 3, 4, 5, and 6 all redden (the run is in the task log).
 """
 
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -100,17 +101,22 @@ async def _put_at_the_month_ceiling(agent: dict) -> None:
 
 
 async def _catchup_row(user_id: UUID) -> dict:
-    """A curator mid-chain: scheduled, its last pass resolved as `ran`, and its
-    watermark ahead of the start time the chain was handed — so the only thing
-    left that can stop the next pass is a permission answer."""
+    """A curator mid-chain: scheduled, its last pass resolved as `ran`, a cursor with
+    an unread slot, and its watermark ahead of the start time the chain was handed —
+    so the only thing left that can stop the next pass is a permission answer.
+
+    The unread slot is load-bearing, not decoration: a lane whose cursor is empty has
+    read up to its own watermark, and the chain refuses that pass as work wasted."""
     agent = await agent_service.get_agent_by_id(
         (await agent_service.get_or_create_curator(user_id))["id"]
     )
     started = datetime.now(UTC)
     await get_pool().execute(
-        "UPDATE agents SET curated_through = $2, last_run_outcome = 'ran' WHERE id = $1",
+        "UPDATE agents SET curated_through = $2, last_run_outcome = 'ran', "
+        "curation_cursor = $3::jsonb WHERE id = $1",
         agent["id"],
         started + timedelta(milliseconds=1),
+        json.dumps({"since": "unread"}),
     )
     return agent, started
 
@@ -149,15 +155,13 @@ async def test_the_chained_catchup_pass_runs_with_no_stripe_key(
     monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-test-key")
     queued = _capture_catchup_dispatch(monkeypatch)
 
-    await agent_schedules._queue_curator_catchup(agent, started, 2, workspace={"id": uuid.uuid4()})
+    await agent_schedules._queue_curator_catchup(agent, started, workspace={"id": uuid.uuid4()})
     assert len(queued) == 1, "the chain declined without saying so, which is the defect"
 
     with managed_billing(monkeypatch):
         assert billing_service.billing_enabled()
         queued.clear()
-        await agent_schedules._queue_curator_catchup(
-            agent, started, 2, workspace={"id": uuid.uuid4()}
-        )
+        await agent_schedules._queue_curator_catchup(agent, started, workspace={"id": uuid.uuid4()})
 
     assert queued == [], "the same row on a billed install is a free account, and it declines"
 
@@ -196,7 +200,7 @@ async def test_the_plan_question_is_never_asked_not_merely_answered(
     monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-test-key")
     queued = _capture_catchup_dispatch(monkeypatch)
 
-    await agent_schedules._queue_curator_catchup(agent, started, 2, workspace={"id": uuid.uuid4()})
+    await agent_schedules._queue_curator_catchup(agent, started, workspace={"id": uuid.uuid4()})
 
     assert len(queued) == 1
 

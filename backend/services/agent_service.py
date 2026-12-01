@@ -930,27 +930,6 @@ async def refund_run(agent_id: UUID) -> None:
     )
 
 
-async def claim_catchup(agent_id: UUID, limit: int) -> bool:
-    """One shared, atomic 24-hour allowance across all catch-up chains/triggers.
-
-    Attempts consume the allowance even if they fail, so repeated failures
-    cannot turn into unlimited platform-funded model calls.
-    """
-    return bool(
-        await get_pool().fetchval(
-            "UPDATE agents SET catchup_runs=CASE "
-            "WHEN catchup_window_started > now()-interval '24 hours' THEN catchup_runs+1 ELSE 1 END, "
-            "catchup_window_started=CASE WHEN catchup_window_started > now()-interval '24 hours' "
-            "THEN catchup_window_started ELSE now() END "
-            "WHERE id=$1 AND (catchup_window_started IS NULL "
-            "OR catchup_window_started <= now()-interval '24 hours' OR catchup_runs < $2) "
-            "RETURNING true",
-            agent_id,
-            limit,
-        )
-    )
-
-
 async def mark_run_skipped(agent_id: UUID, reason: str, *, cost: RunAccount) -> None:
     """Resolve a consumed tick that stopped at a designed scheduler gate, and own
     the WHOLE resolution of that tick.
