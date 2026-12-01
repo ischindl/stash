@@ -347,7 +347,7 @@ Before starting:
   and a part run prints neither `turn started` nor `turn finished`, because those two lines are the
   un-parted run's bracket and a part must not be counted inside it. A pass that spends no turn names the guard
   that refused it with a `guard=` token (`curator_off`, `not_pro`, `no_pending_input`,
-  `catchup_ceiling`, and for a drain part `endpoint_pressure` beside `claim_held`,
+  and for a drain part `endpoint_pressure` beside `claim_held`,
   `lane_lock_held`, `needs_auth`, `user_gone` and `slot_absent_or_done`), and a catch-up chain that stops mid-backlog names the condition
   that ended it (`outcome_not_ran`, `no_progress`) — the cost decision is the one guard
   that answers in both places, on the line that also carries `metered=`, `is_pro=` and
