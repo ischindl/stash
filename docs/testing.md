@@ -820,6 +820,26 @@ On mismatch it aborts before collecting anything, naming the observed value and 
 beside two dozen misleading failures is still misleading. `cli/tests/test_env_guard.py` locks
 all of that, the remedy string included.
 
+### Test hermeticity
+
+One `stash hook run <agent> <event>` dispatch derives two things from the home directory: the
+agent's data dir, which is where it records `upload_status.json`, and the config root
+`~/.stash/config.json`, which is what answers `is_configured()`. The second one decides whether
+the hook talks to a server at all. A suite that redirects only the first therefore reports a
+verdict about whoever ran it — and on a signed-in laptop it authenticates an upload of a
+fabricated session with the developer's own key, then leaves that attempt in the health record
+`stash status` reads. So `cli/tests/conftest.py` binds both halves together:
+`_remap_plugin_data_dirs` remaps the data dirs *and* fakes the config root (plus the ambient
+`STASH_*` variables a resolver would otherwise inherit), and `isolated_hook_dispatch` layers on
+the config file a configured-machine test wants.
+
+`cli/tests/test_hook_home_isolation.py` is the guard, and it manufactures a signed-in machine
+pointed at a non-resolving host rather than inheriting one, so neither the reproduction nor the
+regression needs an account or touches the network. CI cannot see this class of failure at all:
+its runner has no Stash account to find, which is exactly why a test can be red on a developer's
+laptop and green on CI for weeks. A test that needs the configured answer says so in its own
+fixture; none may borrow the runner's.
+
 ---
 
 ## Plugin tests

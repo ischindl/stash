@@ -155,14 +155,67 @@ _AGENT_DATA_DIR_ENV = {
     "pi": "STASH_PI_DATA",
 }
 
+# Ambient variables a home-derived resolver consults, all cleared for one dispatch.
+# The first three belong to `cli/config.py`'s `load_config`, which lets an environment
+# variable stand in for the config file it cannot find, so an inherited one names a real
+# endpoint to a test that believes it has none. The rest are the per-agent data-dir
+# bindings above: with them gone, a stale flat hook module falls back to a path under the
+# fake home instead of the real one. `STASH_TELEMETRY` and `PI_CODING_AGENT_DIR` are absent
+# on purpose - the first gates telemetry rather than a home-derived sink, and the second
+# feeds the guidance installer, which no hook dispatch in this package reaches (the tests
+# that do care clear it themselves).
+_AMBIENT_STASH_ENV = ("STASH_URL", "STASH_API_KEY", "STASH_SCOPE", *_AGENT_DATA_DIR_ENV.values())
+
+
+def _fake_config_root(monkeypatch, tmp_path: Path) -> Path:
+    """Give this test a home directory of its own and return it.
+
+    The two patches do separate jobs: `HOME` is what `os.path.expanduser` consults on
+    POSIX, while the `Path.home` patch is what moves home on a platform where it comes from
+    `USERPROFILE`, and it is also the value the plugin's call-time resolver
+    (`agent_config.cli_config`) asks on every call. Patching only one of them leaves a
+    reader on the machine that ran the suite.
+
+    The directory is deliberately left empty: with no `config.json` inside it,
+    `is_configured()` answers "no machine here", which is the machine every hook test in
+    this package believes it is running on. A configured machine makes a green dispatch
+    upload - correct product behaviour, and the reason a test must not inherit one.
+    """
+    home = tmp_path / "fake-home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    return home
+
 
 def _remap_plugin_data_dirs(
     monkeypatch, tmp_path: Path, existing: tuple[str, ...]
 ) -> dict[str, Path]:
-    """Point every registered plugin data dir under `tmp_path`, creating only the
-    named agents' directories. `PLUGIN_DATA_DIRS` is built from the real home at
-    import time, and a hook must never write outside the test tree."""
+    """Bind both things a hook dispatch derives from the home directory to `tmp_path`.
+
+    The first is the data dir it records into: `PLUGIN_DATA_DIRS` is built from the real
+    home at import time, so this remaps the map and creates only the named agents'
+    directories, because `guard_hook_main` records only into one that already exists.
+
+    The second is the config root that answers `is_configured()`, and it used to stay the
+    machine's. A hook asks `agent_config.cli_config`, which resolves `Path.home()` on every
+    call, so on a laptop with a Stash account it found the developer's api_key and endpoint,
+    POSTed a fabricated event to their service, and wrote the upload-health row the test then
+    asserted was absent - red for whoever is signed in and green on CI's clean box, which is
+    why nobody noticed (STAS-529). So this also fakes the config root and clears
+    `_AMBIENT_STASH_ENV`. `agent_config.cli_config` is reached by faking home; `hooks.py`
+    and `scope.py` bind the same path at import time, which no `Path.home` patch can reach,
+    so both bindings are repointed here. Nothing writes a `config.json`: the default this
+    fixture hands every caller is an unconfigured machine, and a test that wants the other
+    answer writes one itself (see `isolated_hook_dispatch` below).
+    """
     import cli.main
+    import stashai.plugin.hooks as plugin_hooks
+    import stashai.plugin.scope as plugin_scope
+
+    home = _fake_config_root(monkeypatch, tmp_path)
+    for var in _AMBIENT_STASH_ENV:
+        monkeypatch.delenv(var, raising=False)
 
     remapped: dict[str, Path] = {}
     for agent in cli.main.PLUGIN_DATA_DIRS:
@@ -171,6 +224,10 @@ def _remap_plugin_data_dirs(
             data_dir.mkdir(parents=True)
         remapped[agent] = data_dir
     monkeypatch.setattr(cli.main, "PLUGIN_DATA_DIRS", remapped)
+
+    config_file = home / ".stash" / "config.json"
+    for binding in (plugin_hooks, plugin_scope):
+        monkeypatch.setattr(binding, "_CONFIG_FILE", config_file)
     return remapped
 
 
@@ -224,11 +281,9 @@ def isolated_hook_dispatch(
     data_dirs[agent] = dispatcher_dir
     monkeypatch.setattr(cli.main, "PLUGIN_DATA_DIRS", data_dirs)
 
-    home = tmp_path / "fake-home"
-    home.mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-
+    # The helper already faked home and repointed both bindings to it; this is the same
+    # path, so the only extra step is the config file a configured-machine test wants.
+    home = _fake_config_root(monkeypatch, tmp_path)
     config_file = home / ".stash" / "config.json"
     config_file.parent.mkdir(parents=True, exist_ok=True)
     if configured:
