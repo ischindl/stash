@@ -119,10 +119,13 @@ being deployed, which is why no step in this runbook has to move a checkout.
 `docker-compose.dogfood.yml` declares it as a required interpolation with no default,
 and compose resolves interpolations for every command including `config`.
 
-Lanes this stack actually runs today: `backend`, `worker`, `heavy-worker`, `beat`,
-`frontend`. `sync-worker` is pinned by the founder file so it
+Lanes this stack actually runs today: `backend`, `worker`, `heavy-worker`,
+`viz-worker`, `beat`, `frontend`. `sync-worker` is pinned by the founder file so it
 can never come up on a different commit, but it has no container: do not start
-`sync-worker` casually, it has a backlog measured in hundreds of tasks.
+`sync-worker` casually, it has a backlog measured in hundreds of tasks. `viz-worker`
+is pinned too, and unlike `sync-worker` it MUST be started: beat publishes into `viz`
+whether or not a consumer is up, so a pinned-but-unstarted `viz-worker` means the viz
+caches silently stop warming while every queue depth in the stack looks healthy.
 
 ## Build the pair, from the commit and nothing else
 
@@ -245,7 +248,7 @@ BASE_IMAGE=stash-backend:main-<sha8>-pi docker compose -p stash \
   --project-directory /home/schindler/git/stash \
   -f docker-compose.prod.yml -f docker-compose.local.yml \
   -f docker-compose.dogfood.yml -f docker-compose.founder.yml \
-  up -d --no-deps backend worker heavy-worker beat frontend
+  up -d --no-deps backend worker heavy-worker viz-worker beat frontend
 ```
 
 `config | grep image:` is the proof of the effective pair; do not skip it. `--no-deps`
@@ -258,7 +261,8 @@ container, and never restart its database or Redis.
 ```bash
 curl -sS -D - -o /dev/null http://localhost:3456/health | tr -d '\r' | grep -i '^x-stash-cli-latest:'
 git show "$(git rev-parse refs/heads/deploy/main)":pyproject.toml | grep -m1 '^version = '
-docker inspect stash-backend-1 stash-worker-1 stash-heavy-worker-1 stash-beat-1 \
+docker inspect stash-backend-1 stash-worker-1 stash-heavy-worker-1 stash-viz-worker-1 \
+  stash-beat-1 \
   stash-frontend-1 --format '{{.Name}} {{.Config.Image}}'
 curl -sS -o /dev/null -w '%{http_code}\n' http://localhost:3457/login
 docker logs --since 10m stash-backend-1 2>&1 | grep -ciE 'error|traceback|exception'

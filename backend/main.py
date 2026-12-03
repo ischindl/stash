@@ -79,8 +79,9 @@ SECURITY_HEADERS = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Background workers (file extraction, embedding reconcile, viz
-    # precompute, session summarizer) now run in the Celery `worker` and
-    # `beat` services — see backend/celery_app.py.
+    # precompute, session summarizer) now run in the Celery worker lanes
+    # (`worker`, `heavy-worker`, `sync-worker`, `viz-worker`) and `beat` —
+    # see backend/celery_app.py.
     await init_db()
     # Must follow init_db(): the in-process Alembic run calls fileConfig(), which
     # replaces the root handlers, so a handler installed earlier would be discarded.

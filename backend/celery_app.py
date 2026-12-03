@@ -5,6 +5,10 @@ One process model:
   - `worker`  (celery worker)   — executes cheap, bounded tasks (`-Q default`).
   - `heavy worker`              — executes the long-running task families
                                   (`-Q heavy`), see `task_routes`.
+  - `viz worker`                — executes the cache warm-up that beat
+                                  fires every 300 s (`-Q viz`), so it never
+                                  waits for a curator run or makes room for
+                                  one.
   - `beat`    (celery beat)     — fires the periodic tasks in `beat_schedule`.
 
 Each task module is added to `include` when it lands. Adding a module to
@@ -76,12 +80,14 @@ celery = Celery(
 
 celery.conf.update(
     task_default_queue="default",
-    # Source crawls have their own pool so extraction retries cannot block syncing.
-    # Slow extraction, exports, and agent runs use heavy; beat sweeps use default.
+    # Four pools: beat sweeps and cheap tasks on default; slow extraction, exports
+    # and agent runs on heavy; source crawls on sync, so extraction retries cannot
+    # block syncing; viz cache warm-up on viz.
     task_queues=(
         Queue("default"),
         Queue("heavy"),
         Queue("sync"),
+        Queue("viz"),
     ),
     task_routes={
         "backend.tasks.extraction.extract_file_text": {"queue": "heavy"},
@@ -96,7 +102,9 @@ celery.conf.update(
         # Parts are curator runs of one window each; they belong on the same lane
         # their parent drain runs on (STAS-461).
         "backend.tasks.agent_schedules.run_curator_part": {"queue": "heavy"},
-        "backend.tasks.viz.precompute": {"queue": "heavy"},
+        # Viz warms caches the request path can recompute itself; it must never
+        # hold a slot the curator family runs on.
+        "backend.tasks.viz.precompute": {"queue": "viz"},
     },
     task_acks_late=True,
     task_reject_on_worker_lost=True,

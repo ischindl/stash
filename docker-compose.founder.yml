@@ -103,6 +103,9 @@ services:
   sync-worker:
     image: stash-backend:main-007347cc-pi
 
+  viz-worker:
+    image: stash-backend:main-007347cc-pi
+
   beat:
     image: stash-backend:main-007347cc-pi
 

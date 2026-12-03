@@ -564,9 +564,11 @@ PIDS+=($!)
 
 # --- Celery workers + beat ---
 # Same commands as docker-compose.prod.yml; beat must run as exactly one instance.
-# Two workers split by task weight: long-running tasks (renders, extractions,
-# crawls, agent runs) get their own "heavy" pool so every beat sweep and cheap
-# task on "default" stays snappy (see task_routes).
+# Four workers split by task weight: cheap tasks and every beat sweep stay on
+# default; long-running tasks (renders, extractions, crawls, agent runs) get
+# their own heavy pool; source crawls get sync; the viz cache warm-up gets a
+# pool of its own, so a UMAP batch is never what makes a curator wait (see
+# task_routes).
 echo "[worker]   Starting celery worker (default queue)..."
 celery -A backend.celery_app worker --loglevel=info --concurrency=4 -Q default &
 PIDS+=($!)
@@ -577,6 +579,10 @@ PIDS+=($!)
 
 echo "[worker]   Starting celery source sync worker..."
 celery -A backend.celery_app worker --loglevel=info --concurrency=2 -Q sync &
+PIDS+=($!)
+
+echo "[worker]   Starting celery viz precompute worker..."
+celery -A backend.celery_app worker --loglevel=info --concurrency=1 -Q viz &
 PIDS+=($!)
 
 echo "[beat]     Starting celery beat..."

@@ -275,7 +275,7 @@ def test_every_celery_lane_names_the_backend_address():
     blocks = service_blocks(PROD_COMPOSE)
     lanes = celery_services(blocks)
 
-    assert lanes == {"worker", "heavy-worker", "sync-worker"}, (
+    assert lanes == {"worker", "heavy-worker", "sync-worker", "viz-worker"}, (
         f"the detector found {sorted(lanes)}; the contract covers exactly the celery"
         " worker lanes and beat must not be one of them"
     )

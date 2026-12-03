@@ -152,6 +152,31 @@ services:
       - backend_secrets:/app/.secrets
     command: ["celery", "-A", "backend.celery_app", "worker", "--loglevel=info", "--concurrency=2", "-Q", "sync"]
 
+  # Cache warm-up gets its own pool: it beats every 300 s, fits a UMAP inline, and
+  # its run must never be the reason a curator waits. Concurrency 1 keeps one UMAP
+  # per process and one child inside the box budget named above. The
+  # LOCAL_STASH_API_URL line matches its siblings: the guard in
+  # test_local_exec_agent_env.py requires every celery worker lane to name it, and
+  # this lane execs no agent turn of its own.
+  viz-worker:
+    image: ghcr.io/fergana-labs/stash-backend:0.1.495
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0
+      LOCAL_STASH_API_URL: http://backend:3456
+    volumes:
+      - backend_secrets:/app/.secrets
+    command: ["celery", "-A", "backend.celery_app", "worker", "--loglevel=info", "--concurrency=1", "-Q", "viz"]
+
   beat:
     image: ghcr.io/fergana-labs/stash-backend:0.1.495
     restart: always
