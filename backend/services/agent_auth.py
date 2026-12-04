@@ -828,6 +828,52 @@ def _synthesized_models_json(
     )
 
 
+def endpoint_origin(url: str) -> tuple[str, str, int]:
+    """The (scheme, host, port) a request to `url` reaches, or a refusal.
+
+    Unknown is a refusal and never a substitute: an address with no scheme, no host, or a
+    scheme that is not http(s) names no machine, and this answer is the only thing that
+    decides whether a stored key may ride. The scheme's default port is filled in so `box`
+    and `box:80` are one destination while `box:8080` is another, and scheme case plus host
+    case come out equal because parsing lowercases both.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ProviderNotConfigured(f"model endpoint {url!r} names no address to send to")
+    default_port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme, parsed.hostname, parsed.port or default_port
+
+
+def require_credential_destination(doc: dict, models_json: str) -> None:
+    """Refuse to hand this credential's key to a host its owner did not name.
+
+    One rule at the one moment it matters: the key of a stored endpoint doc is exported to
+    the harness only when every baseUrl in the provider config about to be written reaches
+    the origin stored in that same doc. A file naming another origin is refused, not
+    rewritten and not run keyless, because silently changing where the key goes is the
+    failure this guard exists to end. A keyless endpoint has no Stash secret here to protect
+    and is left exactly as shipped; a provider entry naming no baseUrl claims no
+    destination, which is the shape Settings already accepts. The providers mapping is
+    indexed, not defended: parse-don't-validate is this file's own rule (see
+    `save_local_models_json`), so a stored file shaped wrong is a crash with a traceback,
+    never a silent pass.
+    """
+    if not doc.get("api_key"):
+        return
+    stored_origin = endpoint_origin(doc["base_url"])
+    providers = json.loads(models_json)["providers"]
+    for provider in providers.values():
+        declared = provider.get("baseUrl")
+        if declared is None:
+            continue
+        if endpoint_origin(declared) != stored_origin:
+            raise ProviderNotConfigured(
+                f"the stored models.json sends this endpoint's key to {declared}, which is "
+                f"not the configured endpoint {doc['base_url']}; put the address you mean on "
+                "the endpoint itself, or point that file back at that box"
+            )
+
+
 def _local_auth(cred: dict, home: str = _SPRITE_HOME, model_override: str | None = None) -> RunAuth:
     """Local model: the credential is a JSON doc describing the user's own
     OpenAI-compatible endpoint (base_url, model, optional api_key). pi reads a
@@ -880,6 +926,7 @@ def _local_auth(cred: dict, home: str = _SPRITE_HOME, model_override: str | None
         if override is not None
         else _synthesized_models_json(base_url, model, doc["context_window"], key_ref, thinking)
     )
+    require_credential_destination(doc, models_json)
     return RunAuth(
         harness=harness_mod.PI,
         env=env,

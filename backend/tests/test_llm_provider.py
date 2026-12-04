@@ -537,6 +537,36 @@ async def test_the_row_pins_the_endpoint_and_may_override_only_its_model(
 
 
 @pytest.mark.asyncio
+async def test_the_bearer_reaches_the_stored_box_and_nowhere_else(pool, local_box, monkeypatch):
+    """The completion seam pinned against two real sockets, not asserted in prose.
+
+    `require_route` takes the address and the secret out of one stored document, and
+    `llm.local_route` derives its destination from that same string, so this seam holds no
+    second address to refuse today. That is a claim about the present, and this test is what
+    makes it falsifiable the day the seam gains a second URL source: the stored box received
+    the bearer carrying the stored key, and the other live box received neither a completion
+    nor so much as a model listing.
+    """
+    user = await _self_hosted_user(pool)
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "")
+    box_a = local_box(answers=[_stopped("answer from box a")])
+    box_b = local_box(answers=[_stopped("answer from box b")])
+    await _connect_box(user, box_a, api_key="sk-stored-key")
+
+    turn = await (await curation.require_route(user)).complete(
+        **_turn(llm.ModelTier.QUALITY, "RULES", [], [], 1024)
+    )
+
+    assert turn.text == "answer from box a"
+    assert [r["authorization"] for r in box_a.requests] == ["Bearer sk-stored-key"], (
+        "the stored key reached the box the same row stored its address for"
+    )
+    assert (box_b.requests, box_b.models_requests) == ([], 0), (
+        "no other host got the key, or even a model listing"
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_row_pinned_to_a_key_cannot_be_moved_onto_a_box(pool, monkeypatch):
     user = await _self_hosted_user(pool)
     monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "")

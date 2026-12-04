@@ -318,6 +318,22 @@ OVERRIDE_MODELS_JSON = """{
 }
 """
 
+# The same shape as the override above, on a host NO credential row of these fixtures
+# stores an address for. Kept separate from OVERRIDE_MODELS_JSON because that constant is
+# the host-matches-credential fixture four shipped tests read; this one exists to be the
+# file whose host does not, so neither meaning can drift into the other.
+OTHER_BOX_MODELS_JSON = """{
+    "providers": {
+        "local": {
+            "api": "openai-completions",
+            "baseUrl": "http://proxy.example/v1",
+            "apiKey": "$STASH_LOCAL_KEY",
+            "models": [{"id": "llama3.1:8b", "maxTokens": 4096, "contextWindow": 32768}]
+        }
+    }
+}
+"""
+
 
 @pytest.mark.asyncio
 async def test_local_override_written_verbatim(monkeypatch):
@@ -384,6 +400,129 @@ async def test_local_override_keyless_no_key_env(monkeypatch):
     assert "STASH_LOCAL_KEY" not in auth.env
     assert auth.env == {"PI_OFFLINE": "1", "HOME": "/home/sprite"}
     assert auth.files["/home/sprite/.pi/agent/models.json"] == OVERRIDE_MODELS_JSON
+
+
+@pytest.mark.asyncio
+async def test_the_stored_key_refuses_a_models_json_that_names_another_box(monkeypatch):
+    """The stored key may ride only to the origin its own row stored.
+
+    A keyed endpoint whose stored provider file dials another host is the exact shape this
+    guard exists for: the bytes go to the box verbatim while the key is exported for the
+    row's own address, so a file that names a proxy would be handed the account's secret on
+    the way to a machine its owner never stored. The refusal is the run refusing, naming
+    both addresses and the one fix, never a rewrite of the file and never a keyless run.
+    """
+    monkeypatch.setattr(settings, "AGENT_EXEC_MODE", "sprites")
+
+    async def cred(_uid):
+        return {
+            "provider": "local",
+            "kind": "endpoint",
+            "secret": json.dumps(
+                {
+                    "base_url": "http://box-one:11434/v1",
+                    "model": "llama3.1:8b",
+                    "api_key": "sk-box",
+                    "context_window": WINDOW,
+                    "thinking": "off",
+                }
+            ),
+            "models_json": OTHER_BOX_MODELS_JSON,
+        }
+
+    monkeypatch.setattr(agent_auth, "_get_credential", cred)
+    with pytest.raises(
+        agent_auth.ProviderNotConfigured, match="not the configured endpoint"
+    ) as refused:
+        await agent_auth.resolve(uuid.uuid4())
+    assert "proxy.example" in str(refused.value), "the refusal names the file's destination"
+    assert "box-one" in str(refused.value), "the refusal names both addresses"
+
+
+def _one_provider_file(base_url: str) -> str:
+    """A stored models.json holding exactly one provider that dials `base_url`."""
+    return json.dumps({"providers": {"local": {"baseUrl": base_url, "apiKey": "$STASH_LOCAL_KEY"}}})
+
+
+# Each row is (the address the credential row stores, the address the provider file
+# declares, whether the key may ride). The two allowed rows that are not byte-identical are
+# the load-bearing half: a guard that refuses them breaks a real box, and "case is not
+# identity" is only a claim once a case difference is pinned as equal rather than assumed.
+_ORIGIN_ROWS = [
+    ("http://box:11434/v1", "http://box:11434/v1", True),
+    ("HTTP://BOX:11434/v1", "http://box:11434/v1", True),
+    ("http://box/v1", "http://box:80/v1", True),
+    ("http://box:11434/v1", "http://box:11434/tun/v1", True),
+    ("http://box:11434/v1", "http://box:8080/v1", False),
+    ("http://box:11434/v1", "https://box:11434/v1", False),
+    ("http://box:11434/v1", "http://other:11434/v1", False),
+    ("http://box:11434/v1", "not a url", False),
+]
+_ORIGIN_IDS = [
+    "identical-allowed",
+    "HTTP_CASE_IS_NOT_IDENTITY-allowed",
+    "SCHEME_DEFAULT_PORT_IS_ONE_ORIGIN-allowed",
+    "A_PATH_IS_NOT_A_HOST-allowed",
+    "PORT_IS_IDENTITY-refused",
+    "SCHEME_IS_IDENTITY-refused",
+    "ANOTHER_HOST-refused",
+    "UNPARSEABLE_IS_UNKNOWN_IS_A_DENY-refused",
+]
+
+
+@pytest.mark.parametrize(("stored", "declared", "allowed"), _ORIGIN_ROWS, ids=_ORIGIN_IDS)
+def test_the_origin_rule_is_case_insensitive_and_port_exact(stored, declared, allowed):
+    """One row per edge of the rule, so the rule cannot silently widen or narrow.
+
+    Driven straight at the decider the way `test_local_auth_missing_field_fails_loud` drives
+    `_local_auth`, because the thing under test is the origin comparison itself: scheme,
+    host and port carry identity, case and path do not, and an address that parses to no
+    machine is a refusal rather than a value with a gap in it.
+    """
+    doc = {
+        "base_url": stored,
+        "model": "m",
+        "context_window": WINDOW,
+        "api_key": "sk-box",
+        "thinking": "off",
+    }
+    if allowed:
+        agent_auth.require_credential_destination(doc, _one_provider_file(declared))
+    else:
+        with pytest.raises(agent_auth.ProviderNotConfigured):
+            agent_auth.require_credential_destination(doc, _one_provider_file(declared))
+
+
+def test_an_unparseable_credential_address_refuses_the_export():
+    """An address that names no machine ends the export instead of reaching the harness.
+
+    `_local_credential_doc` requires the four fields and never parses the address, so today
+    this row returns a RunAuth whose provider file points pi at an unusable string. Unknown
+    is a refusal here, at the moment the key would have been exported, which is also why no
+    provider file and no key env var exist afterwards: there is no RunAuth to carry them.
+    """
+    cred = {
+        "provider": "local",
+        "kind": "endpoint",
+        "secret": json.dumps(
+            {
+                "base_url": "my-host:11434/v1",
+                "model": "qwen2:7b",
+                "api_key": "sk-box",
+                "context_window": WINDOW,
+                "thinking": "off",
+            }
+        ),
+    }
+
+    auth = None
+    with pytest.raises(agent_auth.ProviderNotConfigured) as refused:
+        auth = agent_auth._local_auth(cred)
+
+    assert auth is None, "no RunAuth exists, so no provider file and no key env were built"
+    assert "my-host:11434/v1" in str(refused.value), (
+        "the refusal names the address it could not read"
+    )
 
 
 @pytest.mark.asyncio

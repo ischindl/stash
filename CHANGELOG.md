@@ -340,6 +340,40 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Fixed
 
+- A key Stash stores for one model box can no longer be handed to a turn that dials a different
+  box. The gap was at the export, not at the connect form: a stored endpoint row carries its own
+  address, and a user who saved their own `models.json` in Settings had those bytes written to the
+  harness verbatim, so the file could name a host the credential row never named while the row's
+  key was exported beside it in `STASH_LOCAL_KEY`. Nothing compared the two documents. One rule
+  now decides it, in one codepath with no compatibility branch: the provider config about to be
+  written may reach only the origin the credential itself stores, compared after parsing on
+  scheme, host and port with the scheme's default port filled in. So an `https` box and an `http`
+  box are different destinations even at one host and port, and `box:11434` and `box:8080` are
+  different destinations, while `HTTP://Box:11434` and `http://box:11434` are one destination
+  because parsing lowercases scheme and host, and a path difference inside one origin is not a
+  different destination. An address that parses to no scheme, no host, or a scheme that is not
+  http or https names no machine, and that is a refusal which says
+  "model endpoint ... names no address to send to" - never a substitute address, never a keyless
+  run, never a rewritten file. A box that resolves but does not answer keeps its own older
+  sentence, which was already a refusal. Act on it this way if you front one box with a tunnel:
+  reconnect the box at the address you actually dial, so the tunnel URL is what the endpoint row
+  stores, or keep your stored file pointed at the box's own address. An endpoint you gave no key
+  still writes your file verbatim, because there is no secret to withhold, and a provider key or
+  OAuth document you hand to Claude, Codex or pi is dialled by that harness against its own
+  provider - an address Stash does not name and this change does not control. Two things this
+  deliberately does not do: it deletes no stored credential and adds no migration (`check_heads`
+  still reports one head, `0278`). And the `fix(security)` commit line that promised a default
+  `localhost:8080` endpoint plus a host-scoped credential sweep is retired here rather than built:
+  `8080` exists on trunk only as a test fixture URL, the `settings_audit` table that line names
+  exists nowhere, `docker-compose.prod.yml` runs no model gateway at all so there is no installer
+  to hold a default, and `user_agent_credentials` keeps its address inside a Fernet-encrypted
+  document with no host column for any migration to compare. The 13 999 calls and 2 786 failures
+  that message counts could not be reproduced from anywhere reachable: they exist in no source but
+  that commit message, no production database is configured in this checkout, and
+  `agent_run_accounts` records which dispatch resolved and with which outcome while carrying no
+  destination, host or URL column. This guard stands on the codepath it closes and on four tests, one of which
+  drives two real sockets and proves the unchosen box receives neither a request nor a model
+  listing.
 - A personal wiki curator on a compose install read its feed, spent its pass and wrote
   nothing, and its row looked exactly like a lane with nothing left to curate. The cause was
   one setting's fallback: `LOCAL_STASH_API_URL` — the address the backend hands the harness
