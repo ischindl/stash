@@ -354,7 +354,7 @@ async def recompute_memory(
     onboarding flow: connect sources, upload documents, watch the wiki build.
     Enforces the same free-tier sleep-time allowance as the scheduler."""
     from ..config import settings
-    from ..services import agent_auth, agent_service
+    from ..services import agent_auth, agent_service, scoped_curation_service
     from ..tasks.agent_schedules import run_curator_now
 
     # A workspace's curator runs on the workspace's own credentials and
@@ -367,6 +367,17 @@ async def recompute_memory(
         )
     user_id = current_user["id"]
     curator = await agent_service.get_or_create_curator(user_id)
+    # Ruling 13 first, before anything is asked of a provider: this curator is scoped
+    # exactly when `workspace_for_agent` says so, and a scoped run reads every end user's
+    # material in the workspace. An account that made a local model its default moved its
+    # inference onto its own box, so the run is refused here, with this route's own 503
+    # naming the lane and both ways out, rather than accepted and refused later by the
+    # run body. A personal Memory curator (no activated workspace) is not that lane and
+    # answers on the box its account chose, unchanged.
+    try:
+        await scoped_curation_service.require_cross_account_lane(curator)
+    except agent_auth.ProviderNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     # The same question the run itself asks, asked the same way: this gate refuses only
     # when `_pending_input` would also decline. Counting from the watermark instead 409d
     # the one lane that had work — a curator mid-history-drain keeps its whole unread

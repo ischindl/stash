@@ -379,7 +379,7 @@ async def _sample_personal_pass(
         )
         return
     await curator_calibration.observe(
-        curator_calibration.key_from_configuration(agent), characters, priced_seconds
+        await curator_calibration.key_from_configuration(agent), characters, priced_seconds
     )
 
 
@@ -1946,9 +1946,22 @@ async def _first_day_curator_tick(scope_user_id: UUID) -> None:
 
 
 async def _maybe_dispatch_first_day_run(scope_user_id: UUID, agent: dict, now: datetime) -> None:
+    """Dispatch a new account's first curator run, or say why it was not dispatched.
+
+    Every early return reports itself. This task ran once per account and returned
+    `succeeded` in milliseconds whether it dispatched a curator or no-opped, so an
+    account whose lane never resolved looked healthy: measured on the live deployment,
+    six Memory curators sat stale for months with pending changes (the oldest from
+    2026-09-01) while this tick kept reporting success. The reason is one NAME per
+    state, because the row's outcome tokens are not this function's to widen.
+    """
     from ..services import agent_auth, scoped_curation_service
 
     if agent["run_mode"] != "scheduled":
+        logger.info(
+            "first-day curator tick: agent %s not dispatched (run_mode_off)",
+            agent["id"],
+        )
         return
     # A curator that has never run skips the debounce: its seeded last_run_at
     # is the backfill point (~account creation), which would otherwise mute
@@ -1958,13 +1971,30 @@ async def _maybe_dispatch_first_day_run(scope_user_id: UUID, agent: dict, now: d
         and agent["last_run_at"]
         and agent["last_run_at"] > now - FIRST_DAY_DEBOUNCE
     ):
+        logger.info(
+            "first-day curator tick: agent %s not dispatched (debounced_until=%s)",
+            agent["id"],
+            agent["last_run_at"] + FIRST_DAY_DEBOUNCE,
+        )
         return
     workspace = await scoped_curation_service.workspace_for_agent(agent)
     try:
         await scoped_curation_service.require_run_auth(agent, workspace=workspace)
-    except (agent_auth.NeedsAuth, agent_auth.ProviderNotConfigured):
+    except (agent_auth.NeedsAuth, agent_auth.ProviderNotConfigured) as e:
+        # WARNING, not INFO: a lane that never resolves is the state that leaves a
+        # curator stale with pending changes while this tick reports success, and the
+        # words come from the site that knows which of those states this is.
+        logger.warning(
+            "first-day curator tick: agent %s not dispatched (no_lane): %s",
+            agent["id"],
+            e,
+        )
         return
     if not await _pending_input(agent, workspace):
+        logger.info(
+            "first-day curator tick: agent %s not dispatched (no_pending_input)",
+            agent["id"],
+        )
         return
     # Unmetered, and platform-triggered, for the same reason: the platform is the
     # trigger, so the run must not eat the scope's free monthly curator allowance,
@@ -2050,16 +2080,20 @@ async def _consume_due_tick(agent, workspace) -> bool | None:
     # state moves the counter. Pinned by AC10.
     try:
         metered = await scoped_curation_service.require_run_auth(agent, workspace=workspace)
-    except (agent_auth.NeedsAuth, agent_auth.ProviderNotConfigured):
+    except (agent_auth.NeedsAuth, agent_auth.ProviderNotConfigured) as e:
         # WARNING, not INFO: this skip recurs every tick forever, INFO drowns
         # in a beat that ticks every minute, and `docker compose logs` is the
         # first place a self-hoster looks. The row shows the same block.
-        logger.warning(
-            "agent schedule: no runnable model for agent %s — every tick will skip until "
-            "ANTHROPIC_API_KEY is set on the backend or a model endpoint is connected "
-            "under Settings → Cloud agent model",
-            agent["id"],
-        )
+        #
+        # The cause is the caught exception's own words, spoken by the site that knows
+        # it (`agent_auth.resolve`, `_managed`, `require_answered_endpoint`,
+        # `require_route`, `require_cross_account_lane`): which state this is -- no
+        # credential connected, the account's flagged box not answering, a pinned cloud
+        # provider that is not connected, a cross-account lane the account default
+        # refuses -- is not something this site can tell from the exception's TYPE, and
+        # naming `ANTHROPIC_API_KEY` here blamed the backend's key for lanes that never
+        # read it (ruling 11).
+        logger.warning("agent schedule: no runnable model for agent %s: %s", agent["id"], e)
         await agent_service.mark_run_skipped(
             agent["id"],
             "no_credential",

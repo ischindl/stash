@@ -26,11 +26,22 @@ _ASSISTANT_EVENT_TYPES = ("assistant_message", "assistant")
 # task — a reply ("You're right—…") or a refusal ("I need more context…").
 # The 2026-05 backfill cached hundreds of these as titles; reject them so a
 # conversational LLM response is never stored again.
+#
+# STAS-511 (2026-11-30): the separator class is now shared by every opener, because it used
+# to be spelled per entry and `sure[,. ]` had no `!` — so "Sure! Here is what I found about
+# the deploy script." survived the guard, got truncated at the bang by `_first_clause`, and
+# was cached as the session's permanent title "Sure". A locally-hosted box answers
+# conversationally far more often than a hosted model does, and STAS-511 routes titles to
+# the customer's own box, which makes this hole hot rather than theoretical. One class for
+# the whole family is the fix: a hole in one entry is invisible again the moment each entry
+# carries its own copy. Widening only ever REJECTS (the fail-safe direction — no task is
+# ever named "Okay!" or "No!").
+_REPLY_SEP = r"[,.—–! ]"
 _REPLY_SHAPED = re.compile(
-    r"^(you're |you are |i'll |i've |i'd |i'm |i am |i need |i don't |i do not |"
-    r"i cannot |i can't |i apologize|i appreciate |unable to |yes[,—. ]|no[,—. ]|"
-    r"sure[,. ]|okay[,. ]|thanks|great question|your |"
-    r"(perfect|pong|done|great)[.!]?$)",
+    r"^(you're|you are|i'll|i've|i'd|i'm|i am|i need|i don't|i do not|i cannot|i can't|"
+    r"i apologize|i appreciate|unable to|yes|no|sure|okay|thanks|great question|your)"
+    rf"(?:{_REPLY_SEP}|$)|"
+    r"^(perfect|pong|done|great)[.!]?$",
     re.IGNORECASE,
 )
 
@@ -82,7 +93,7 @@ async def titles_for_sessions(
         stale_session_ids.append(session_id)
 
     if enqueue_missing and stale_session_ids:
-        _enqueue_title_generation(owner_user_id, stale_session_ids[:ENQUEUE_MISSING_LIMIT])
+        await _enqueue_title_generation(owner_user_id, stale_session_ids[:ENQUEUE_MISSING_LIMIT])
 
     return titles
 
@@ -98,7 +109,7 @@ async def title_for_events(owner_user_id: UUID, session_id: str, events: list[di
     if row:
         return row["title"]
 
-    _enqueue_title_generation(owner_user_id, [session_id])
+    await _enqueue_title_generation(owner_user_id, [session_id])
     return title_from_events(events, session_id)
 
 
@@ -129,8 +140,25 @@ async def set_user_title(owner_user_id: UUID, session_id: str, title: str) -> st
     return cleaned
 
 
-def _enqueue_title_generation(owner_user_id: UUID, session_ids: list[str]) -> None:
-    if not settings.ANTHROPIC_API_KEY:
+async def title_lane_configured(owner_user_id: UUID) -> bool:
+    """Whether a generated title is on the table for this owner, without knocking.
+
+    Two answers make it true: the backend holds its key (the deployment's provider), or
+    the account named a local endpoint of its own (its own provider). One predicate owned
+    here, because three gates used to copy `settings.ANTHROPIC_API_KEY` alone and a
+    flagged account would have gone unenqueued by every one of them. This never probes
+    the box: a gate that knocked on every page load would price the box's uptime into
+    browsing, and a box that is down owes a refusal from the generator, not silence.
+    """
+    from . import agent_auth
+
+    if settings.ANTHROPIC_API_KEY:
+        return True
+    return await agent_auth.default_credential_id(owner_user_id) is not None
+
+
+async def _enqueue_title_generation(owner_user_id: UUID, session_ids: list[str]) -> None:
+    if not await title_lane_configured(owner_user_id):
         return
 
     from ..tasks.session_titles import generate_session_title

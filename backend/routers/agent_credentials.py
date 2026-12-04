@@ -57,6 +57,11 @@ class ContextWindowRequest(BaseModel):
     context_window: int
 
 
+class DefaultEndpointRequest(BaseModel):
+    # One field, and null is a legal value: setting and clearing are one codepath.
+    credential_id: UUID | None
+
+
 class LocalTestRequest(BaseModel):
     base_url: str
     model: str
@@ -80,10 +85,15 @@ async def list_credentials(current_user: dict = Depends(get_current_user)):
     the next turn, one session after the user chose it, so only the server that
     builds the argv gets to say what may be chosen.
     """
+    default_id = await agent_auth.default_credential_id(current_user["id"])
     return {
         "connected": await agent_auth.list_connected(current_user["id"]),
         "endpoints": await agent_auth.list_local_endpoints(current_user["id"]),
         "local": await agent_auth.local_credential(current_user["id"]),
+        # The row the account marked as its default, reported rather than derived in the
+        # browser: connect appends, so two rows can carry one base URL and the address
+        # cannot identify the default.
+        "default_credential_id": str(default_id) if default_id is not None else None,
         "thinking_levels": list(model_provider.THINKING_LEVELS),
     }
 
@@ -303,12 +313,45 @@ async def put_endpoint_context_window(
     return {"ok": True, "context_window": doc["context_window"]}
 
 
+@router.put("/default")
+async def put_default_local_endpoint(
+    req: DefaultEndpointRequest, current_user: dict = Depends(get_current_user)
+):
+    """Mark one local endpoint as this account's default model endpoint, or clear the
+    mark with a null id.
+
+    Setting it switches the platform's provider off for this account: its curators,
+    turns, ask answers and titles stop naming a cloud provider and dial this box, and a
+    box that is not answering makes those lanes refuse by name rather than fall back.
+    Clearing it returns the account to the resolution it has today.
+
+    An id addresses this user's local endpoints only: a foreign id or a key provider's
+    row reads as 404, never as a default to store. The answer reports the stored value.
+    """
+    try:
+        stored = await agent_auth.set_default_local_credential(
+            current_user["id"], req.credential_id
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="no such local endpoint")
+    return {"ok": True, "default_credential_id": str(stored) if stored is not None else None}
+
+
 @router.delete("/endpoints/{credential_id}")
 async def disconnect_endpoint(credential_id: UUID, current_user: dict = Depends(get_current_user)):
     """Disconnect exactly one local endpoint. Refused (409, listing the agents)
     while any of the user's agents pins it — deleting the box under a running
-    curator would strand that agent mid-map."""
-    refs = await agent_service.disconnect_local_endpoint(current_user["id"], credential_id)
+    curator would strand that agent mid-map. Refused the same way while the account
+    names it as its default model endpoint: clearing that mark silently is the switch
+    back to the cloud the account turned off, so the user clears it himself first.
+    """
+    try:
+        refs = await agent_service.disconnect_local_endpoint(current_user["id"], credential_id)
+    except agent_auth.DefaultEndpointInUse as e:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": str(e), "agents": []},
+        )
     if refs:
         raise HTTPException(
             status_code=409,

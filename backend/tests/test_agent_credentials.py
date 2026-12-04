@@ -523,8 +523,12 @@ async def test_list_returns_local_doc_including_its_key(client: AsyncClient, _st
     await _connect_local(client, key, "http://tunnel.example/v1", "llama3.1:8b", "sk-local-abcdef")
     r = await client.get(LIST_URL, headers=_auth(key))
     assert r.status_code == 200, r.text
-    assert r.json()["connected"] == ["local"]
-    assert r.json()["local"] == {
+    body = r.json()
+    assert body["connected"] == ["local"]
+    # The doc names the row it came from: connect appends, so two boxes can carry one
+    # base URL, and a key shown on screen is attributed to a row and never to an address.
+    assert body["local"] == {
+        "credential_id": body["endpoints"][0]["id"],
         "base_url": "http://tunnel.example/v1",
         "model": "llama3.1:8b",
         "api_key": "sk-local-abcdef",
@@ -538,7 +542,9 @@ async def test_list_returns_local_doc_keyless(client: AsyncClient, _stub_probe):
     key = await _register(client)
     await _connect_local(client, key, "http://tunnel.example/v1", "llama3.1:8b")
     r = await client.get(LIST_URL, headers=_auth(key))
-    assert r.json()["local"] == {
+    body = r.json()
+    assert body["local"] == {
+        "credential_id": body["endpoints"][0]["id"],
         "base_url": "http://tunnel.example/v1",
         "model": "llama3.1:8b",
         "api_key": None,
@@ -558,6 +564,9 @@ async def test_list_local_is_null_when_nothing_connected(client: AsyncClient):
         "connected": [],
         "endpoints": [],
         "local": None,
+        # Reported, not derived in the browser: no mark means the account kept the
+        # resolution it had before the setting existed.
+        "default_credential_id": None,
         "thinking_levels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
     }
 

@@ -14,6 +14,7 @@ import {
   probeLocalEndpoint,
   probeSavedEndpoint,
   PROBE_ONLY_MODEL,
+  setDefaultLocalEndpoint,
   setEndpointContextWindow,
   setEndpointThinking,
   startAgentOAuth,
@@ -62,6 +63,11 @@ export default function AgentModelSection() {
   const [connected, setConnected] = useState<string[]>([]);
   const [endpoints, setEndpoints] = useState<ModelEndpoint[]>([]);
   const [local, setLocal] = useState<LocalEndpointDoc | null>(null);
+  // Which box answers for this account, as the server reported it and then as its
+  // writes confirm it. It is held here rather than per row because the fact is
+  // exclusive: marking a second box takes the mark off the first, which a row's own
+  // state could show wrongly.
+  const [defaultId, setDefaultId] = useState<string | null>(null);
   // The levels the server says this deployment's harness accepts. Held from the
   // load rather than written out here, so a level pi would refuse can never be
   // offered, and never invented here either: the server reports its accepted
@@ -76,6 +82,7 @@ export default function AgentModelSection() {
         setConnected(status.connected);
         setEndpoints(status.endpoints);
         setLocal(status.local);
+        setDefaultId(status.default_credential_id);
         setThinkingLevels(status.thinking_levels);
         setLoadError(null);
       })
@@ -112,8 +119,10 @@ export default function AgentModelSection() {
           <EndpointsPanel
             endpoints={endpoints}
             local={local}
+            defaultId={defaultId}
             thinkingLevels={thinkingLevels}
             onChanged={refresh}
+            onDefaulted={setDefaultId}
           />
         </div>
       )}
@@ -378,13 +387,17 @@ function ProbeVerdictLine({
 function EndpointsPanel({
   endpoints,
   local,
+  defaultId,
   thinkingLevels,
   onChanged,
+  onDefaulted,
 }: {
   endpoints: ModelEndpoint[];
   local: LocalEndpointDoc | null;
+  defaultId: string | null;
   thinkingLevels: string[];
   onChanged: () => void;
+  onDefaulted: (markedId: string | null) => void;
 }) {
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -499,8 +512,18 @@ function EndpointsPanel({
           <p className="mt-0.5 text-[12.5px] text-muted-foreground">
             Ollama or any OpenAI-compatible endpoint your cloud computer can reach — expose it
             with a tunnel (cloudflared, ngrok) or self-host it. Runs use the endpoint you pin;
-            unpinned runs use the first one you added.
+            unpinned runs use the box you mark as your default, or the first one you added while
+            you have marked none.
           </p>
+          {endpoints.length > 0 && (
+            <p className="mt-2 text-[12px] text-muted-foreground">
+              Marking a default moves this account onto that box for its curator passes, its
+              agent turns, ask-the-stash and its session titles, and a box that is not answering
+              makes those refuse rather than fall back to our provider. It does not change how
+              your content is embedded, and it does not move a turn this deployment runs on a
+              cloud computer.
+            </p>
+          )}
         </div>
       </div>
 
@@ -512,9 +535,11 @@ function EndpointsPanel({
             <EndpointRow
               key={endpoint.id}
               endpoint={endpoint}
-              keyDoc={local && local.base_url === endpoint.base_url ? local : null}
+              keyDoc={local && local.credential_id === endpoint.id ? local : null}
+              isDefault={endpoint.id === defaultId}
               thinkingLevels={thinkingLevels}
               onRemoved={seedDraftAfterRemoval}
+              onDefaulted={onDefaulted}
             />
           ))}
         </ul>
@@ -616,19 +641,27 @@ function EndpointsPanel({
 function EndpointRow({
   endpoint,
   keyDoc,
+  isDefault,
   thinkingLevels,
   onRemoved,
+  onDefaulted,
 }: {
   endpoint: ModelEndpoint;
   /** The stored key document, but only for the one endpoint it describes: the
    *  server reveals a key for the endpoint a run resolves to by default and for
    *  no other, so every other row shows no key affordance at all. */
   keyDoc: LocalEndpointDoc | null;
+  /** Whether this box is the one that answers for the account. Exclusive across
+   *  rows, so it arrives from the list rather than being kept here. */
+  isDefault: boolean;
   /** The levels this deployment's harness accepts, as the server reported them. */
   thinkingLevels: string[];
   /** Fired only once the server confirms the removal, with the address to leave
    *  behind as the add-form's draft. A refusal fires nothing. */
   onRemoved: (removedBaseUrl: string) => void;
+  /** Fired with the id the server confirmed as the account's default, or null once
+   *  it confirms the mark is cleared. */
+  onDefaulted: (markedId: string | null) => void;
 }) {
   const confirm = useConfirm();
   const [revealed, setRevealed] = useState(false);
@@ -721,6 +754,24 @@ function EndpointRow({
     }
   }
 
+  // The mark is a write and nothing else, and what the row shows afterwards is the id the
+  // server answered with rather than the one clicked: an account has one default, so the
+  // answer also tells this row whether it still holds the mark. A refusal — a box the
+  // account cannot drop while it is marked, among them — leaves the mark where it was and
+  // puts the server's own sentence under the row.
+  async function markDefault(markedId: string | null) {
+    setBusy(true);
+    setError(null);
+    try {
+      const answer = await setDefaultLocalEndpoint(markedId);
+      onDefaulted(answer.default_credential_id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not change the default endpoint");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function remove() {
     const sure = await confirm({
       title: `Remove ${endpoint.name}?`,
@@ -775,6 +826,21 @@ function EndpointRow({
               key: {keyDoc.api_key}
             </div>
           )}
+          {isDefault && staleLoadError && (
+            // Said plainly, because every lane this mark moves now refuses rather than
+            // falling back: a default box that is not answering is a refusal in progress.
+            <div className="mt-1 text-[11.5px] text-error">
+              This is your default box and it is not answering, so your curator passes, agent
+              turns, ask-the-stash and session titles are refusing until it is back.
+            </div>
+          )}
+          <DefaultEndpointControl
+            endpointId={endpoint.id}
+            endpointName={endpoint.name}
+            isDefault={isDefault}
+            busy={busy}
+            onSet={markDefault}
+          />
           <ThinkingLevelControl
             storedLevel={storedLevel}
             levels={thinkingLevels}
@@ -829,6 +895,50 @@ function EndpointRow({
       )}
       {error && <p className="mt-2 text-[12px] text-error">{error}</p>}
     </li>
+  );
+}
+
+/** The account's default box, marked from the row it names. One control answers both
+ *  directions — marking this box and clearing the mark are the same write with a
+ *  different value — because the account has one default and the server refuses a
+ *  second reading of it. The button says which way the next click moves it.
+ *
+ *  What the mark covers is stated once, above the list, and is not repeated per row. */
+function DefaultEndpointControl({
+  endpointId,
+  endpointName,
+  isDefault,
+  busy,
+  onSet,
+}: {
+  endpointId: string;
+  endpointName: string;
+  isDefault: boolean;
+  busy: boolean;
+  onSet: (markedId: string | null) => Promise<void>;
+}) {
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        onClick={() => onSet(isDefault ? null : endpointId)}
+        disabled={busy}
+        aria-pressed={isDefault}
+        aria-label={`${isDefault ? "Clear default box" : "Make default box"} for ${endpointName}`}
+        className={
+          isDefault
+            ? "rounded-md border border-[var(--color-success)] bg-[var(--color-success)]/15 px-2.5 py-1 text-[12px] font-medium text-[var(--color-success)] disabled:opacity-60"
+            : "rounded-md border border-border px-2.5 py-1 text-[12px] text-foreground hover:bg-raised disabled:opacity-60"
+        }
+      >
+        {isDefault ? "Default box — clear" : "Make default box"}
+      </button>
+      <span className="text-[11.5px] text-muted-foreground">
+        {isDefault
+          ? "your unpinned runs, curator passes, ask-the-stash and session titles dial this box"
+          : "the box your unpinned runs, curator passes, ask-the-stash and session titles dial"}
+      </span>
+    </div>
   );
 }
 

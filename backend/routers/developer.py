@@ -372,18 +372,19 @@ async def _runnable_curator(scope_user_id: UUID, user_id: UUID) -> dict:
     """Authorize a developer's backend curation run."""
     from ..services import agent_auth, scoped_curation_service
 
-    await _require_active_workspace(scope_user_id)
+    workspace = await _require_active_workspace(scope_user_id)
     if not await permission_service.is_workspace_member(scope_user_id, user_id):
         raise HTTPException(status_code=403, detail="Not a workspace member")
-    # Scoped curation runs on the provider the backend's configuration names: its
-    # own key when it has one, the local endpoint its scope account connected when
-    # it has none. Nothing per-row overrides that choice — a run that silently
-    # changed providers would also silently change whose servers hold the
-    # customers' transcripts. The row IS read first, because its pins name which
-    # box a keyless stack dials: gating before reading it could only ever ask the
-    # backend's key, which is the answer that skips a founder's ticks forever.
+    # The row is read first, because its pins name WHICH box a run dials: gating before
+    # reading it could only ever ask the backend's key. Then the two questions this lane
+    # has to answer before it dispatches anything: whether the scope account's own
+    # default may carry this lane at all (ruling 13: an account that defaulted to its
+    # box cannot send other accounts' material to it), and which provider the run
+    # completes on. A refusal is this route's own 503 naming the lane and both ways out,
+    # not a 202 whose task fails once the worker reaches the same guard in the run body.
     curator = await agent_service.get_or_create_curator(scope_user_id, wiki="external")
     try:
+        await scoped_curation_service.require_cross_account_lane(curator, workspace)
         await scoped_curation_service.require_route(scope_user_id, curator)
     except agent_auth.ProviderNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

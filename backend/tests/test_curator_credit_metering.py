@@ -238,6 +238,69 @@ async def test_a_box_lane_is_unmetered_and_a_cloud_lane_is_metered_on_one_beat(
 
 
 @pytest.mark.asyncio
+async def test_the_account_default_meters_the_allowance_and_not_the_backend_key(
+    client: AsyncClient, _db_pool, monkeypatch: pytest.MonkeyPatch
+):
+    """AC8 — the free allowance answers the account's flag, not the server's key.
+
+    The backend key is SET here, which is the whole point: before this card the
+    metering question was `costs_platform_tokens` of a lane that the key always won,
+    so an account running its own box was charged platform runs it never cost the
+    platform. Marking a default is what flips the answer, and it has to flip all the
+    way down to the counter and to the drain chain, or a flagged account is rationed
+    for a spend that is not the platform's. Local exec mode because a flagged account
+    whose turn would exec on a sprite is refused outright (ruling 7) rather than metered.
+
+    The twin account is the other half of the proof: same box connected, same backend
+    key, nothing marked — its lane is the platform's and stays metered (ruling R4).
+    """
+    monkeypatch.setattr(settings, "AGENT_EXEC_MODE", "local")
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-platform-key")
+
+    flagged_key, flagged_uid = await _register(client)
+    await _connect_box(client, flagged_key, monkeypatch)
+    endpoints = await client.get("/api/v1/me/agent-credentials", headers=_auth(flagged_key))
+    box_id = endpoints.json()["endpoints"][0]["id"]
+    marked = await client.put(
+        "/api/v1/me/agent-credentials/default",
+        json={"credential_id": box_id},
+        headers=_auth(flagged_key),
+    )
+    assert marked.status_code == 200, marked.text
+    flagged_agent = await _curator_with_work(flagged_uid)
+
+    twin_key, twin_uid = await _register(client)
+    await _connect_box(client, twin_key, monkeypatch)
+
+    # The route-level answer is where the defect lived: the key is set for both
+    # accounts, and only the one that named a box stops costing platform tokens.
+    flagged_route = await agent_auth.account_route(flagged_uid)
+    twin_route = await agent_auth.account_route(twin_uid)
+    assert flagged_route.costs_platform_tokens is False
+    assert flagged_route.route_class == "local"
+    assert twin_route.costs_platform_tokens is True
+    assert twin_route.route_class == "anthropic"
+
+    dispatched = await _capture_dispatch(monkeypatch)
+    assert await agent_schedules._run_due() == 1
+    assert dispatched[0][1] == {"metered": False}, dispatched[0]
+    assert await _counter(flagged_agent["id"]) == 0
+
+    # A second due tick: still nothing charged, and the tick still took its clock slot,
+    # so the beat is not re-firing the same minute every minute.
+    await _make_due(flagged_agent)
+    assert await agent_schedules._run_due() == 1
+    assert await _counter(flagged_agent["id"]) == 0, (
+        "two ticks on an account's own box move the platform allowance by nothing"
+    )
+    assert (await _row(flagged_agent["id"]))["last_run_at"] is not None
+
+    # The drain chain reads the same answer: a free account draining its own history on
+    # its own box is never told it is out of platform runs.
+    assert await agent_schedules._chain_permitted(flagged_agent, None) is True
+
+
+@pytest.mark.asyncio
 async def test_every_designed_skip_is_net_zero_and_still_consumes_its_tick(
     client: AsyncClient, _db_pool, monkeypatch: pytest.MonkeyPatch, sprite_mode
 ):

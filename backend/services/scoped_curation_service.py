@@ -253,45 +253,30 @@ def _retry_size_error(name: str, arguments: dict) -> dict | None:
 
 
 async def require_route(user_id: UUID, agent: dict | None = None) -> llm.Route:
-    """The one provider this run completes on, answered by configuration alone.
+    """The one provider this run completes on, answered per account.
 
-    The backend's own key is the hosted product's provider and is never
-    second-guessed by a box that happens to be connected too. A stack with no key
-    is precisely the self-hosted machine that must curate on its own endpoint, so
-    it takes the local endpoint the console stored. An agent row may say WHICH
-    box (`credential_id`) and may override its model id, but never a base URL or
-    a key — those stay whatever the connect stored. Nothing here tries one
-    provider and then the other: a run that silently changed providers would also
-    silently change whose servers hold the customers' transcripts, which is the
-    one thing this path exists to control.
+    The backend's own key is the hosted product's provider, and it answers for the
+    accounts that named no box of their own. An account that marked a default model
+    endpoint switches that key off for itself: its box answers, and a box that does not
+    answer is a refusal rather than a run on the platform's key (operator ruling R1).
+    Everything about that precedence lives in
+    :func:`agent_auth.account_route`, which the harness lane, the title lane and the
+    ask lane resolve through too, so no lane of one account can disagree with another.
 
-    The box is probed before the run is accepted, because a curator dispatched
-    onto a powered-off endpoint would spend its lane's one attempt to report a
-    connection error. A stack with neither provider is a refusal naming both
-    remedies.
+    An agent row may say WHICH box (`credential_id`) and may override its model id,
+    but never a base URL or a key — those stay whatever the connect stored. Nothing
+    here tries one provider and then the other: a run that silently changed providers
+    would also silently change whose servers hold the customers' transcripts, which is
+    the one thing this path exists to control. The box is probed before the run is
+    accepted, because a curator dispatched onto a powered-off endpoint would spend its
+    lane's one attempt to report a connection error.
     """
-    if settings.ANTHROPIC_API_KEY:
-        return llm.anthropic_route()
     credential_id = agent.get("credential_id") if agent else None
-    if credential_id is not None:
-        doc = await agent_auth.local_endpoint_for_id(user_id, UUID(str(credential_id)))
-    else:
-        doc = await agent_auth.local_credential(user_id)
-    if doc is None:
-        raise agent_auth.ProviderNotConfigured(
-            "Scoped curation requires the backend ANTHROPIC_API_KEY "
-            "or a connected local model endpoint"
-        )
-    probe = await agent_auth.probe_local_endpoint(doc["base_url"], doc["api_key"])
-    if not probe["ok"]:
-        raise agent_auth.ProviderNotConfigured(
-            f"Local model endpoint {doc['base_url']} is not answering: {probe['error_detail']}"
-        )
-    # The row may name a different model to ask this box for; naming none leaves
-    # the credential's own model in charge. A row can never name the address or
-    # the secret, only which model on the stored address answers.
-    model = (agent.get("model_id") if agent else None) or doc["model"]
-    return llm.local_route(doc["base_url"], model, doc["api_key"])
+    return await agent_auth.account_route(
+        user_id,
+        credential_id=UUID(str(credential_id)) if credential_id is not None else None,
+        model_id=agent.get("model_id") if agent else None,
+    )
 
 
 async def workspace_for_agent(agent: dict) -> dict | None:
@@ -351,11 +336,53 @@ async def require_run_auth(agent: dict, *, workspace=_UNSET) -> bool:
     """
     if workspace is _UNSET:
         workspace = await workspace_for_agent(agent)
+    await require_cross_account_lane(agent, workspace)
     if workspace is not None:
         route = await require_route(UUID(str(agent["user_id"])), agent)
         return route.costs_platform_tokens
     auth = await agent_auth.resolve(UUID(str(agent["user_id"])), agent["model_provider"])
     return agent_auth.costs_platform_tokens(auth)
+
+
+async def require_cross_account_lane(agent: dict, workspace=_UNSET) -> None:
+    """Refuse a cross-account scoped run for an account that defaults to its own box.
+
+    `workspace_for_agent` scopes exactly two curators, and scopes them precisely
+    because their inputs cross people: the External-wiki curator folds several end
+    users' material, and a workspace's own Memory curator reads them too. Two wrong
+    answers are open here and both are refused (operator ruling 13). Leaving the lane on
+    the backend's key would make the account default's claim false for content this
+    account does own; moving it to that account's box would ship other people's content
+    to one person's private machine, an egress decision nobody has made. So the run
+    resolves no provider and pays none, and the account is told both ways out.
+
+    `workspace` is `workspace_for_agent`'s answer for this agent, and it is what makes
+    the predicate: only a scoped run reads other accounts' material, so a flagged
+    account's personal curator still runs on the box its account chose. A caller that
+    already holds that answer (the beat, the scoped run body, the curator pre-flight)
+    passes it and pays no second read; a caller that does not asks for it here.
+
+    An account with no default is untouched by any of this: the guard reads one stored
+    pointer and returns.
+    """
+    if workspace is _UNSET:
+        workspace = await workspace_for_agent(agent)
+    if workspace is None:
+        return
+    user_id = UUID(str(agent["user_id"]))
+    if await agent_auth.default_credential_id(user_id) is None:
+        return
+    lane = (
+        "The External-wiki curator"
+        if agent["curator_wiki"] == "external"
+        else "This workspace's Memory curator"
+    )
+    raise agent_auth.ProviderNotConfigured(
+        f"{lane} cannot run on this account's default local model endpoint: its inputs come "
+        "from other accounts, and an account default cannot isolate them. Clear the account's "
+        "default model endpoint so this lane uses the deployment's provider, or run the whole "
+        "stack on the local box."
+    )
 
 
 def system_prompt(purpose: str) -> str:
@@ -1432,6 +1459,14 @@ async def run(
     from . import agent_service
 
     owner = workspace["scope_user_id"]
+    # Ruling 13 is stated here, at the one site every scoped dispatch reaches, and not
+    # only on the beat's `require_run_auth`: the manual "Run now" routes resolve a
+    # credential to answer their own question and then hand the run over without asking
+    # it, so a guard placed only on the beat leaves those routes shipping this
+    # workspace's end users' material to the account's own box. Answering it again here
+    # costs an unflagged account one stored-pointer read and runs before any provider is
+    # resolved, so a flagged one pays nothing at all.
+    await require_cross_account_lane(agent, workspace)
     # One provider for the whole run, resolved before the first pass: every scope
     # of every pass completes on it, so one run never puts one customer's
     # transcripts on a different provider than the one its dispatch authorised.

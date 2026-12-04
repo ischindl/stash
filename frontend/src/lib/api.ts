@@ -2555,15 +2555,17 @@ export type ModelEndpoint = {
   probe_error?: string;
 };
 
-/** The stored document of the endpoint a run resolves to when nothing is pinned:
- *  the OLDEST connected one. It carries no id, so a key-reveal control can only be
- *  attributed to a list row by base_url equality. */
+/** The stored document of the endpoint a run resolves to when nothing is pinned, i.e.
+ *  the account's default box, or the OLDEST connected one while it has marked none.
+ *  `credential_id` names the row this doc came from, so a key-reveal control is
+ *  attributed to a row rather than to a base URL two rows can carry. */
 export type LocalEndpointDoc = {
   base_url: string;
   model: string;
   api_key: string;
   thinking: string;
   context_window: number;
+  credential_id: string;
 };
 
 export type ModelEndpointsStatus = {
@@ -2571,6 +2573,9 @@ export type ModelEndpointsStatus = {
   endpoints: ModelEndpoint[];
   local: LocalEndpointDoc | null;
   thinking_levels: string[];
+  /** Which box answers for this account, or null while it has marked none and every
+   *  lane falls back to the server's provider. */
+  default_credential_id: string | null;
 };
 
 export async function listModelEndpoints(): Promise<ModelEndpointsStatus> {
@@ -2662,14 +2667,27 @@ export async function connectLocalEndpoint(
   });
 }
 
-/** Remove one endpoint by id. A 409 means agents still pin it and NOTHING was
- *  deleted; its object detail (`{message, agents: [{id, name}]}`) survives only on
- *  `ApiError.body`, because an object detail flattens to `API error 409` in
- *  `message`. */
+/** Remove one endpoint by id. A 409 means agents still pin it -- or that it is the
+ *  account's default box -- and NOTHING was deleted; its object detail
+ *  (`{message, agents: [{id, name}]}`) survives only on `ApiError.body`, because an
+ *  object detail flattens to `API error 409` in `message`. */
 export async function deleteLocalEndpoint(
   credentialId: string,
 ): Promise<{ ok: boolean; connected: string[] }> {
   return apiFetch(`/api/v1/me/agent-credentials/endpoints/${credentialId}`, { method: "DELETE" });
+}
+
+/** Mark one box as the account's default, or clear the mark with null. One route and
+ *  one field answer both directions, and the answer is the value the server stored --
+ *  the screen repeats that, not the id it sent. A box that answers the flag answers
+ *  every lane of this account: the server refuses a request that cannot honour it. */
+export async function setDefaultLocalEndpoint(
+  credentialId: string | null,
+): Promise<{ ok: boolean; default_credential_id: string | null }> {
+  return apiFetch("/api/v1/me/agent-credentials/default", {
+    method: "PUT",
+    body: JSON.stringify({ credential_id: credentialId }),
+  });
 }
 
 /** Set one box's reasoning level. The body carries the level and nothing else:

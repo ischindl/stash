@@ -256,7 +256,12 @@ async def test_personal_and_workspace_credentials_stay_separate(client: AsyncCli
         await client.get("/api/v1/me/agent-credentials", headers=_auth(personal_key))
     ).json()
     assert personal_body_json["connected"] == ["local"]
-    assert personal_body_json["local"] == personal_doc
+    # The payload's local doc is the stored secret plus the id of the row it came from:
+    # the screen reveals the key of a row, never of an address two rows can share.
+    assert personal_body_json["local"] == {
+        **personal_doc,
+        "credential_id": personal_body_json["endpoints"][0]["id"],
+    }
     assert [e["base_url"] for e in personal_body_json["endpoints"]] == [
         "http://personal-host:11434/v1"
     ]

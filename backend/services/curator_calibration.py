@@ -23,9 +23,11 @@ twelve cheaper passes rather than never.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from ..config import settings
 from ..database import get_pool
+from . import agent_auth
 
 if TYPE_CHECKING:
     from . import llm
@@ -54,17 +56,24 @@ def key_for(route: llm.Route, agent: dict) -> str:
     return f"{route.route_class}:{agent['curator_wiki']}"
 
 
-def key_from_configuration(agent: dict) -> str:
+async def key_from_configuration(agent: dict) -> str:
     """The same key answered without a route, for a caller that must not knock.
 
-    `scoped_curation_service.require_route` chooses the family by
-    `settings.ANTHROPIC_API_KEY` alone and probes a local endpoint only to prove it
-    answers. A budget question must not pay for that probe, so this mirrors the
-    branch instead of reusing it, and `test_curator_pass_calibration` pins the two
-    answers equal for both families and both lanes -- the one test that keeps the
-    mirror from becoming two sources of truth.
+    The account's own default answers first, because an account that named a box has no
+    `anthropic` lane at all: pricing its grant at the `anthropic` seed while its samples
+    file under `local` is the two-sources-of-truth defect this function exists to avoid,
+    in the one direction a route would not have caught. Only for an account with no
+    default does the family fall out of `settings.ANTHROPIC_API_KEY`, and no local
+    endpoint is probed to answer a budget question.
+
+    `test_curator_pass_calibration` pins the two namings equal in all four states (key
+    set/unset x default marked/unmarked) for both curator lanes -- the one test that
+    keeps this mirror from becoming a second source of truth.
     """
-    family = "anthropic" if settings.ANTHROPIC_API_KEY else "local"
+    if await agent_auth.default_credential_id(UUID(str(agent["user_id"]))):
+        family = "local"
+    else:
+        family = "anthropic" if settings.ANTHROPIC_API_KEY else "local"
     return f"{family}:{agent['curator_wiki']}"
 
 

@@ -739,10 +739,16 @@ async def test_local_mode_other_pin_keeps_machine_login(monkeypatch):
 @pytest.mark.asyncio
 async def test_local_credential_returns_the_stored_doc(monkeypatch):
     """The Settings form reads base URL, model, and the user's own key out of
-    this doc — it is the one place the local row's secret is handed back."""
+    this doc — it is the one place the local row's secret is handed back.
+
+    It also names WHICH row that key came from, because two rows can carry one base
+    URL and the address cannot say which one the reveal belongs to.
+    """
+    row_id = uuid.uuid4()
 
     async def cred(_uid, _provider=None):
         return {
+            "id": row_id,
             "provider": "local",
             "kind": "endpoint",
             "secret": json.dumps(
@@ -763,6 +769,7 @@ async def test_local_credential_returns_the_stored_doc(monkeypatch):
         "api_key": "sk-local",
         "context_window": WINDOW,
         "thinking": "off",
+        "credential_id": str(row_id),
     }
 
 

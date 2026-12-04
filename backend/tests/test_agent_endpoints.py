@@ -586,6 +586,20 @@ async def test_http_connect_appends_and_lists_both_boxes(client: AsyncClient, mo
     ]
     assert all(e["models"] == ["llama", "mistral"] for e in body["endpoints"])
     assert SECRET not in json.dumps(body["endpoints"], default=str)
+    # The reveal names the row it came from, and the mark is reported: two boxes can
+    # share one address, and the address cannot then say which row a key belongs to.
+    assert body["default_credential_id"] is None
+    assert body["local"]["credential_id"] == one.json()["id"]
+
+    marked = await client.put(
+        "/api/v1/me/agent-credentials/default",
+        json={"credential_id": two.json()["id"]},
+        headers=_auth(key),
+    )
+    assert marked.status_code == 200, marked.text
+    after = (await client.get("/api/v1/me/agent-credentials", headers=_auth(key))).json()
+    assert after["default_credential_id"] == two.json()["id"]
+    assert after["local"]["credential_id"] == two.json()["id"]
 
 
 @pytest.mark.asyncio

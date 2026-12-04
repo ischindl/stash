@@ -1,4 +1,5 @@
-"""Direct Anthropic tool-use loop — no Agent SDK / Claude Code subprocess.
+"""Direct tool-use loop over whichever provider this account answers on — no Agent SDK /
+Claude Code subprocess.
 
 The Agent SDK in agent_runtime.py launches the `claude` CLI as a child
 process and proxies our Python tools across an MCP boundary. That works
@@ -28,12 +29,13 @@ from uuid import UUID
 from anthropic import AsyncAnthropic
 
 from ..config import settings
+from . import agent_auth
 from .agent_runtime import (
     _TOOLS_BY_NAME,
     _scope_ctx,
     _user_ctx,
 )
-from .llm import ModelTier, _model_for
+from .llm import ModelTier, Route, _model_for
 from .page_actor import PageActor, install, uninstall
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,20 @@ def _tool_text(handler_result: dict) -> str:
     return "\n".join(parts) if parts else ""
 
 
+async def ask_lane_configured(owner_user_id: UUID) -> bool:
+    """Is any provider on the table for this account's ask lane?
+
+    The account's own box when it has marked one as its default, the deployment's key
+    otherwise. The box is not knocked on here: that probe belongs to the stream, which
+    pays it once and answers a dead box in that box's own transport words. A gate that
+    dialed here too would make every ask pay the probe twice, and the reason is the
+    stream's to give anyway.
+    """
+    return await agent_auth.default_credential_id(owner_user_id) is not None or bool(
+        settings.ANTHROPIC_API_KEY
+    )
+
+
 async def stream_tool_loop(
     *,
     tier: ModelTier,
@@ -101,11 +117,28 @@ async def stream_tool_loop(
     session_id: str | None = None,
     agent_name: str | None = None,
 ) -> AsyncIterator[dict]:
-    """Run an Anthropic tool-use loop, yielding structured events (dicts):
-    `text` / `tool` / `tool_result` / `end`. The caller is responsible for
-    SSE-encoding. Pass `history` (a full [{role, content}] conversation) for a
-    multi-turn chat, or `prompt` for a single user turn."""
-    if not settings.ANTHROPIC_API_KEY:
+    """Run a tool-use loop over the provider this account answers on, yielding structured
+    events (dicts): `text` / `tool` / `tool_result` / `end`. The caller is responsible for
+    SSE-encoding. Pass `history` (a full [{role, content}] conversation) for a multi-turn
+    chat, or `prompt` for a single user turn.
+
+    Whose provider answers is the account's, not the deployment's. An account that marked
+    one of its own endpoints as its default completes on that box, and a box that is not
+    answering is met with its own refusal sentence rather than with the backend's key
+    (operator ruling R2). An account that marked nothing keeps the streaming loop it has
+    always had, key sentence included.
+    """
+    route: Route | None = None
+    if await agent_auth.default_credential_id(owner_user_id) is not None:
+        try:
+            route = await agent_auth.account_route(owner_user_id)
+        except agent_auth.ProviderNotConfigured as refusal:
+            # The account's box is the only provider it has, so there is nothing else to
+            # ask. Its transport's own words answer, and the stream ends there.
+            yield {"type": "text", "delta": str(refusal)}
+            yield {"type": "end"}
+            return
+    elif not settings.ANTHROPIC_API_KEY:
         yield {
             "type": "text",
             "delta": (
@@ -116,8 +149,6 @@ async def stream_tool_loop(
         yield {"type": "end"}
         return
 
-    client = _get_client()
-    model = _model_for(tier)
     tools = _anthropic_tools(tool_set)
     messages: list[dict] = (
         [dict(m) for m in history] if history else [{"role": "user", "content": prompt or ""}]
@@ -127,137 +158,211 @@ async def stream_tool_loop(
     user_token = _user_ctx.set(user_id)
     actor_token = install(_page_actor_for_turn(session_id, agent_name))
     try:
-        for turn_idx in range(max_turns):
-            assistant_blocks: list[dict] = []
-            tool_uses: list[dict] = []
-            # The model's text after a tool call is a fresh thought, but its
-            # deltas would otherwise jam straight onto the previous turn's text
-            # ("…both topics!Both searches…"). Prepend one paragraph break before
-            # the first text chunk of any continued turn — only when there is
-            # follow-up text, so we never leave a trailing blank line.
-            produced_text = False
-
-            async with client.messages.stream(
-                model=model,
-                max_tokens=4096,
-                system=system,
-                tools=tools,
-                messages=messages,
-            ) as stream:
-                # The SDK's stream yields typed helper events on top of the raw
-                # API events. We use two:
-                #   - "text": an assistant text delta (event.text), streamed live.
-                #   - "content_block_stop": carries the *fully accumulated*
-                #     content_block. For a tool_use block its `input` is the
-                #     complete parsed object — the documented-safe point to read
-                #     it. We deliberately ignore the raw `input_json_delta`
-                #     events: streaming partial tool JSON to the UI is the jank
-                #     we want to avoid. The tool surfaces once, with real args.
-                async for event in stream:
-                    etype = getattr(event, "type", None)
-                    if etype == "text":
-                        delta = event.text
-                        if turn_idx > 0 and not produced_text:
-                            delta = "\n\n" + delta
-                        produced_text = True
-                        yield {"type": "text", "delta": delta}
-                    elif etype == "content_block_stop":
-                        block = getattr(event, "content_block", None)
-                        if block is not None and getattr(block, "type", None) == "tool_use":
-                            yield {
-                                "type": "tool",
-                                "id": block.id,
-                                "name": block.name,
-                                "args": block.input or {},
-                            }
-
-                final = await stream.get_final_message()
-
-            # Capture the assistant's full message for the next loop iter,
-            # and gather any tool_use blocks we need to execute.
-            for block in final.content:
-                btype = getattr(block, "type", None)
-                if btype == "text":
-                    assistant_blocks.append({"type": "text", "text": block.text})
-                elif btype == "tool_use":
-                    assistant_blocks.append(
-                        {
-                            "type": "tool_use",
-                            "id": block.id,
-                            "name": block.name,
-                            "input": block.input,
-                        }
-                    )
-                    tool_uses.append(
-                        {
-                            "id": block.id,
-                            "name": block.name,
-                            "input": block.input or {},
-                        }
-                    )
-
-            messages.append({"role": "assistant", "content": assistant_blocks})
-
-            if final.stop_reason != "tool_use" or not tool_uses:
-                # end_turn, max_tokens, stop_sequence — we're done.
-                break
-
-            # Execute each tool, build tool_result blocks for the next turn.
-            # Errors get a generic message in the wire payload and only
-            # non-sensitive metadata in logs. Tool inputs can contain customer
-            # queries, source handles, or transcript text.
-            tool_results: list[dict] = []
-            for use in tool_uses:
-                executor = _TOOLS_BY_NAME.get(use["name"])
-                ok = True
-                if executor is None:
-                    ok = False
-                    logger.warning("agent requested unknown tool: %s", use["name"])
-                    tool_results.append(
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": use["id"],
-                            "content": "tool not available",
-                            "is_error": True,
-                        }
-                    )
-                else:
-                    try:
-                        raw = await executor.handler(use["input"])
-                        text = _tool_text(raw)
-                        tool_results.append(
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": use["id"],
-                                "content": text or "(empty)",
-                            }
-                        )
-                    except Exception as exc:
-                        ok = False
-                        logger.error(
-                            "tool %s failed exception_type=%s",
-                            use["name"],
-                            type(exc).__name__,
-                        )
-                        tool_results.append(
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": use["id"],
-                                "content": "tool failed",
-                                "is_error": True,
-                            }
-                        )
-                # Tell the UI the tool finished. Tools execute after the model
-                # stream closes, so without this the connection sits idle while
-                # a slow tool (e.g. a lazy Drive/Notion fetch) runs — which reads
-                # as a hang. The flag lets the UI drop a citation for a tool that
-                # errored rather than claim it grounded the answer.
-                yield {"type": "tool_result", "id": use["id"], "name": use["name"], "ok": ok}
-
-            messages.append({"role": "user", "content": tool_results})
+        rounds = (
+            _rounds_on_route(route, tier, system, tools, messages, max_turns)
+            if route is not None
+            else _rounds_on_anthropic(tier, system, tools, messages, max_turns)
+        )
+        async for event in rounds:
+            yield event
     finally:
         uninstall(actor_token)
         _user_ctx.reset(user_token)
         _scope_ctx.reset(scope_token)
 
     yield {"type": "end"}
+
+
+async def _rounds_on_anthropic(
+    tier: ModelTier,
+    system: str,
+    tools: list[dict],
+    messages: list[dict],
+    max_turns: int,
+) -> AsyncIterator[dict]:
+    """The deployment's own provider answers, streamed as it always was."""
+    client = _get_client()
+    model = _model_for(tier)
+
+    for turn_idx in range(max_turns):
+        assistant_blocks: list[dict] = []
+        tool_uses: list[dict] = []
+        # The model's text after a tool call is a fresh thought, but its
+        # deltas would otherwise jam straight onto the previous turn's text
+        # ("…both topics!Both searches…"). Prepend one paragraph break before
+        # the first text chunk of any continued turn — only when there is
+        # follow-up text, so we never leave a trailing blank line.
+        produced_text = False
+
+        async with client.messages.stream(
+            model=model,
+            max_tokens=4096,
+            system=system,
+            tools=tools,
+            messages=messages,
+        ) as stream:
+            # The SDK's stream yields typed helper events on top of the raw
+            # API events. We use two:
+            #   - "text": an assistant text delta (event.text), streamed live.
+            #   - "content_block_stop": carries the *fully accumulated*
+            #     content_block. For a tool_use block its `input` is the
+            #     complete parsed object — the documented-safe point to read
+            #     it. We deliberately ignore the raw `input_json_delta`
+            #     events: streaming partial tool JSON to the UI is the jank
+            #     we want to avoid. The tool surfaces once, with real args.
+            async for event in stream:
+                etype = getattr(event, "type", None)
+                if etype == "text":
+                    delta = event.text
+                    if turn_idx > 0 and not produced_text:
+                        delta = "\n\n" + delta
+                    produced_text = True
+                    yield {"type": "text", "delta": delta}
+                elif etype == "content_block_stop":
+                    block = getattr(event, "content_block", None)
+                    if block is not None and getattr(block, "type", None) == "tool_use":
+                        yield {
+                            "type": "tool",
+                            "id": block.id,
+                            "name": block.name,
+                            "args": block.input or {},
+                        }
+
+            final = await stream.get_final_message()
+
+        # Capture the assistant's full message for the next loop iter,
+        # and gather any tool_use blocks we need to execute.
+        for block in final.content:
+            btype = getattr(block, "type", None)
+            if btype == "text":
+                assistant_blocks.append({"type": "text", "text": block.text})
+            elif btype == "tool_use":
+                assistant_blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": block.id,
+                        "name": block.name,
+                        "input": block.input,
+                    }
+                )
+                tool_uses.append(
+                    {
+                        "id": block.id,
+                        "name": block.name,
+                        "input": block.input or {},
+                    }
+                )
+
+        messages.append({"role": "assistant", "content": assistant_blocks})
+
+        if final.stop_reason != "tool_use" or not tool_uses:
+            # end_turn, max_tokens, stop_sequence — we're done.
+            break
+
+        tool_results: list[dict] = []
+        async for event in _run_tool_uses(tool_uses, tool_results):
+            yield event
+
+        messages.append({"role": "user", "content": tool_results})
+
+
+async def _rounds_on_route(
+    route: Route,
+    tier: ModelTier,
+    system: str,
+    tools: list[dict],
+    messages: list[dict],
+    max_turns: int,
+) -> AsyncIterator[dict]:
+    """The same loop, answered by one route instead of by the SDK client.
+
+    A box behind an OpenAI wire hands a round back whole rather than streaming it, so its
+    text arrives as one delta and the tools it asked for are named once the answer is in
+    hand. Nothing else about the loop differs -- the same tools, the same execution helper,
+    the same history -- so an answer from the account's own box grounds itself on the same
+    evidence as an answer from the platform's provider.
+    """
+    for turn_idx in range(max_turns):
+        turn = await route.complete(
+            tier=tier, system=system, messages=messages, tools=tools, max_tokens=4096
+        )
+        if turn.text:
+            # The same paragraph-break rule the streaming round applies: text after a tool
+            # call is a fresh thought, not a continuation of the one before it.
+            yield {
+                "type": "text",
+                "delta": ("\n\n" + turn.text) if turn_idx > 0 else turn.text,
+            }
+        for call in turn.tool_calls:
+            yield {"type": "tool", "id": call.id, "name": call.name, "args": call.input}
+
+        messages.append({"role": "assistant", "content": turn.blocks})
+
+        if turn.stop_reason != "tool_use" or not turn.tool_calls:
+            break
+
+        tool_results: list[dict] = []
+        async for event in _run_tool_uses(
+            [{"id": c.id, "name": c.name, "input": c.input} for c in turn.tool_calls],
+            tool_results,
+        ):
+            yield event
+
+        messages.append({"role": "user", "content": tool_results})
+
+
+async def _run_tool_uses(tool_uses: list[dict], tool_results: list[dict]) -> AsyncIterator[dict]:
+    """Run each tool the model asked for: append its wire block to `tool_results` and
+    yield the event that tells the UI this tool finished.
+
+    One helper for both transports, so an answer that came off the account's own box calls
+    the same tools under the same rules as an answer off Anthropic. Errors get a generic
+    message in the wire payload and only non-sensitive metadata in logs. Tool inputs can
+    contain customer queries, source handles, or transcript text.
+
+    Tools run after the model's answer closes, so without the yielded event the connection
+    sits idle while a slow tool (e.g. a lazy Drive/Notion fetch) runs -- which reads as a
+    hang. The `ok` flag lets the UI drop a citation for a tool that errored rather than
+    claim it grounded the answer.
+    """
+    for use in tool_uses:
+        executor = _TOOLS_BY_NAME.get(use["name"])
+        ok = True
+        if executor is None:
+            ok = False
+            logger.warning("agent requested unknown tool: %s", use["name"])
+            tool_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": use["id"],
+                    "content": "tool not available",
+                    "is_error": True,
+                }
+            )
+        else:
+            try:
+                raw = await executor.handler(use["input"])
+                text = _tool_text(raw)
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": use["id"],
+                        "content": text or "(empty)",
+                    }
+                )
+            except Exception as exc:
+                ok = False
+                logger.error(
+                    "tool %s failed exception_type=%s",
+                    use["name"],
+                    type(exc).__name__,
+                )
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": use["id"],
+                        "content": "tool failed",
+                        "is_error": True,
+                    }
+                )
+        yield {"type": "tool_result", "id": use["id"], "name": use["name"], "ok": ok}

@@ -581,7 +581,7 @@ async def _tick_once(client, _db_pool, monkeypatch, turn, seed=None, digest_prov
 
     assert await _run_due() == 1
     await _run_scheduled_agent(dispatched[0][0], dispatched[0][1])
-    key = curator_calibration.key_from_configuration(
+    key = await curator_calibration.key_from_configuration(
         await agent_service.get_agent_by_id(curator_id)
     )
     return curator_id, key, seen, stamps
@@ -649,7 +649,7 @@ async def _dispatch_once(
     )
 
     await agent_schedules._run_curator_now(curator_id, metered=False)
-    key = curator_calibration.key_from_configuration(
+    key = await curator_calibration.key_from_configuration(
         await agent_service.get_agent_by_id(curator_id)
     )
     return curator_id, key, stamps
@@ -992,7 +992,7 @@ async def test_the_manual_cut_files_its_bound_before_the_next_pass_is_priced(
     assert rows_when_priced == [1], "the bound is durable before the next pass is priced"
 
     agent = await agent_service.get_agent_by_id(run_agent[0])
-    key = curator_calibration.key_from_configuration(agent)
+    key = await curator_calibration.key_from_configuration(agent)
     rows = await _samples(_db_pool, key)
     assert [r["characters"] for r in rows] == [2700], "the grant it was handed, not a read"
     outcome = await _db_pool.fetchval(

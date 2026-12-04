@@ -10,14 +10,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..auth import get_current_user, get_scope
-from ..config import settings
 from ..models import (
     HistoryEventBatchRequest,
     HistoryEventCreateRequest,
     HistoryEventListResponse,
     HistoryEventResponse,
 )
-from ..services import memory_service, user_scope_service
+from ..services import memory_service, session_title_service, user_scope_service
 from ..tasks.agent_schedules import first_day_curator_tick
 from ..tasks.session_titles import generate_session_title
 
@@ -72,7 +71,11 @@ async def push_event(
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    if settings.ANTHROPIC_API_KEY and req.session_id and req.event_type in _TITLE_EVENT_TYPES:
+    if (
+        req.session_id
+        and req.event_type in _TITLE_EVENT_TYPES
+        and await session_title_service.title_lane_configured(owner_user_id)
+    ):
         generate_session_title.delay(str(owner_user_id), req.session_id)
     if req.event_type in _TITLE_EVENT_TYPES:
         first_day_curator_tick.delay(str(owner_user_id))
@@ -102,7 +105,7 @@ async def push_events_batch(
             if event.session_id and event.event_type in _TITLE_EVENT_TYPES
         }
     )
-    if settings.ANTHROPIC_API_KEY:
+    if await session_title_service.title_lane_configured(owner_user_id):
         for session_id in title_session_ids:
             generate_session_title.delay(str(owner_user_id), session_id)
     if title_session_ids:

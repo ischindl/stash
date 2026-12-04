@@ -2,9 +2,12 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from httpx import AsyncClient
 
 from backend.config import settings
 from backend.services import tool_loop
+
+from .test_curator import _register
 
 
 class FakeTool:
@@ -53,12 +56,16 @@ class FakeClient:
 
 
 @pytest.mark.asyncio
-async def test_tool_failures_do_not_log_tool_inputs(monkeypatch):
+async def test_tool_failures_do_not_log_tool_inputs(client: AsyncClient, _db_pool, monkeypatch):
     captured_logs: list[tuple[str, tuple]] = []
 
     def capture_error(message, *args, **kwargs):
         captured_logs.append((message, args))
 
+    # The ask loop asks one per-account question before it dials anything — which provider
+    # this account answers on — so a test that drives it needs an account of its own. This
+    # one marks no default, which is the state whose behaviour must not have moved.
+    _key, owner = await _register(client)
     monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "test-key")
     monkeypatch.setattr(tool_loop, "_get_client", lambda: FakeClient())
     monkeypatch.setattr(tool_loop, "_model_for", lambda tier: "test-model")
@@ -71,7 +78,7 @@ async def test_tool_failures_do_not_log_tool_inputs(monkeypatch):
             tier="fast",
             system="system",
             prompt="prompt",
-            owner_user_id=uuid4(),
+            owner_user_id=owner,
             user_id=uuid4(),
             tool_set=("search_source",),
             max_turns=1,

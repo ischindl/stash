@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from datetime import datetime
 from uuid import UUID
 
@@ -11,9 +12,9 @@ from pydantic import BaseModel
 from starlette.responses import StreamingResponse
 
 from ..auth import get_current_user, get_scope
-from ..config import settings
 from ..database import get_pool
 from ..services import (
+    agent_auth,
     ask_service,
     linear_ticket_service,
     llm,
@@ -23,6 +24,7 @@ from ..services import (
     session_title_service,
     skill_service,
     sprite_service,
+    tool_loop,
     user_scope_service,
     workspace_service,
 )
@@ -181,7 +183,7 @@ async def ask_scope(
     scope_user_id: UUID = Depends(get_scope),
 ):
     owner_user_id = scope_user_id
-    if not settings.ANTHROPIC_API_KEY:
+    if not await tool_loop.ask_lane_configured(owner_user_id):
         raise HTTPException(
             status_code=503,
             detail="Ask-the-scope is not configured (ANTHROPIC_API_KEY unset).",
@@ -233,6 +235,19 @@ _FALLBACK_DEMO = MemoryDemoResponse(
     after_step="“Pick up where we left off on the API gateway refactor.”",
     real=False,
 )
+
+
+_FENCED_JSON = re.compile(r"```(?:json)?\s*\n?(.*?)\n?```", re.DOTALL)
+
+
+def _json_completion(text: str) -> dict:
+    """Parse a completion that was asked to answer with JSON, fences and all.
+
+    The same rule :func:`llm.complete_json` applies to its own answer -- a model that
+    wrapped its JSON in a fence still meant JSON.
+    """
+    match = _FENCED_JSON.search(text)
+    return json.loads((match.group(1) if match else text).strip())
 
 
 @router.post("/memory-demo", response_model=MemoryDemoResponse)
@@ -287,7 +302,20 @@ async def memory_demo(
     )
 
     try:
-        payload = await llm.complete_json(prompt=user_prompt, system=system_prompt, max_tokens=600)
+        # The copy is written from this account's own session prompts, so the account's
+        # own provider writes it: the same route ask-the-stash answers on (operator
+        # ruling 10). The parse rule below is the one `llm.complete_json` applies; it is
+        # spelled out here because that helper speaks only to the deployment's provider,
+        # and widening it for one caller would move the provider layer for one screen.
+        route = await agent_auth.account_route(owner_user_id)
+        turn = await route.complete(
+            tier=llm.ModelTier.FAST,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+            tools=[],
+            max_tokens=600,
+        )
+        payload = _json_completion(turn.text)
         topic = str(payload.get("topic") or title)
         before_steps = [str(s) for s in payload.get("before_steps") or []]
         after_step = str(payload.get("after_step") or "")

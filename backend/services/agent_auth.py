@@ -33,16 +33,31 @@ import httpx
 from ..config import settings
 from ..database import get_pool
 from ..integrations.storage import _decrypt, _encrypt
-from . import billing_service, model_provider, sprite_service
+from . import billing_service, llm, model_provider, sprite_service
 from . import harness as harness_mod
 
 
 class NeedsAuth(Exception):
-    """The user has no connected agent credential and isn't on a managed tier."""
+    """The user has no connected agent credential and isn't on a managed tier.
+
+    Every raise site names its own cause and remedy: this exception is caught in one
+    place (`agent_schedules._dispatch_due_agent`), which logs what it caught, so a
+    bare raise prints nothing and the beat blames the wrong setting (STAS-511 D10).
+    """
 
 
 class ProviderNotConfigured(Exception):
-    """The managed provider (OpenRouter) has no key configured on the server."""
+    """A provider this run would dial is not configured, or is refused for this
+    account. The message always names the cause and what to do about it, for the
+    same reason :class:`NeedsAuth` does."""
+
+
+class DefaultEndpointInUse(Exception):
+    """Refused to disconnect the local endpoint an account names as its default.
+
+    Silently clearing that pointer is the quiet switch back to the cloud this account
+    opted out of, so the disconnect is refused instead. The route renders it as the
+    same 409 shape an agent pin is refused with."""
 
 
 # provider a user connects → the harness it drives.
@@ -434,19 +449,28 @@ async def list_connected(user_id: UUID) -> list[str]:
 
 
 async def local_credential(user_id: UUID) -> dict | None:
-    """The user's stored local endpoint doc, or None when none is connected.
+    """The stored local endpoint doc of the box a run resolves to by default, or
+    None when none is connected.
 
     The one credential the API hands back: the doc is the user's own endpoint
     config — base URL, model id, and the key to their own server — which the
     Settings form needs to show the key it holds and to prefill a reconnect.
     Another provider's secret never travels this path.
+
+    It reads through the account's default pointer rather than creation order, so the
+    key the Settings screen reveals is the key the next turn dials. Two boxes can
+    carry one address, so "the oldest" and "the default" are different rows -- which is
+    why the answer carries the row's own `credential_id`: a key revealed to the screen
+    is attributed to the row it came from, never to an address two rows may share.
     """
-    cred = await _get_credential(user_id, "local")
+    cred = await _default_credential(user_id)
+    if cred is None:
+        cred = await _get_credential(user_id, "local")
     if cred is None:
         return None
     if cred["kind"] != "endpoint":
         raise ValueError(f"local credential has unexpected kind: {cred['kind']}")
-    return _local_credential_doc(cred)
+    return {**_local_credential_doc(cred), "credential_id": str(cred["id"])}
 
 
 async def local_endpoint_for_id(user_id: UUID, credential_id: UUID) -> dict:
@@ -482,13 +506,162 @@ async def delete_credential(user_id: UUID, provider: str) -> None:
     )
 
 
+async def default_credential_id(user_id: UUID) -> UUID | None:
+    """The raw pointer: the endpoint row this account named as its default, or None.
+
+    The ONLY reader of `users.default_local_credential_id` outside this module, and
+    the one place the answer is never re-derived from credential creation order. NULL
+    is a real answer — it means the account marked nothing and keeps today's
+    resolution on every lane.
+    """
+    value = await get_pool().fetchval(
+        "SELECT default_local_credential_id FROM users WHERE id = $1", user_id
+    )
+    return None if value is None else UUID(str(value))
+
+
+async def _default_credential(user_id: UUID) -> dict | None:
+    """The credential ROW the default pointer names, or None when none is marked.
+
+    The row rather than the doc, because the harness lane needs the row's
+    `models_json` override too; :func:`default_local_endpoint` is the doc form the
+    completion lanes call. A pointer that no longer resolves is a broken reference,
+    refused with its own id rather than answered by some other box.
+    """
+    credential_id = await default_credential_id(user_id)
+    if credential_id is None:
+        return None
+    cred = await _get_credential_by_id(user_id, credential_id)
+    if cred is None:
+        raise RuntimeError(
+            f"default_local_credential_id {credential_id} names no credential of this user"
+        )
+    if cred["kind"] != "endpoint":
+        raise RuntimeError(
+            f"default_local_credential_id {credential_id} is a {cred['provider']} key, "
+            "not a local endpoint"
+        )
+    return cred
+
+
+async def default_local_endpoint(user_id: UUID) -> dict | None:
+    """The stored endpoint doc of the box this account named, or None for no default."""
+    credential_id = await default_credential_id(user_id)
+    if credential_id is None:
+        return None
+    return await local_endpoint_for_id(user_id, credential_id)
+
+
+async def set_default_local_credential(user_id: UUID, credential_id: UUID | None) -> UUID | None:
+    """Mark one local endpoint as this account's default, or clear the mark.
+
+    The one writer, so the validation is in one place: a non-null id must resolve to
+    a local endpoint row of this user, by the checks
+    :func:`local_endpoint_for_id` already performs, or the write is refused. Setting
+    and clearing share this codepath because they are one choice with two values.
+
+    Raises LookupError for an id that is not this user's local endpoint — a key
+    provider's row included, since it names no box to dial.
+    """
+    if credential_id is None:
+        await get_pool().execute(
+            "UPDATE users SET default_local_credential_id = NULL WHERE id = $1", user_id
+        )
+        return None
+    row = await get_pool().fetchrow(
+        "SELECT id FROM user_agent_credentials "
+        "WHERE id = $1 AND user_id = $2 AND provider = 'local' AND kind = 'endpoint'",
+        credential_id,
+        user_id,
+    )
+    if row is None:
+        raise LookupError("no such local endpoint")
+    await get_pool().execute(
+        "UPDATE users SET default_local_credential_id = $2 WHERE id = $1", user_id, credential_id
+    )
+    return credential_id
+
+
+async def require_answered_endpoint(doc: dict) -> dict:
+    """Knock once on a box this account named, and refuse in its own transport words.
+
+    One wording shared by the scoped completion lane and the harness lane so the two
+    cannot drift apart: a flagged account whose box is off gets the same sentence from
+    either, and gets a refusal rather than a run on the backend's key (operator ruling
+    R1). Nothing here tries a second provider, and no cloud request is made.
+    """
+    probe = await probe_local_endpoint(doc["base_url"], doc["api_key"])
+    if not probe["ok"]:
+        raise ProviderNotConfigured(
+            f"Local model endpoint {doc['base_url']} is not answering: {probe['error_detail']}"
+        )
+    return doc
+
+
+async def account_route(
+    user_id: UUID,
+    credential_id: UUID | None = None,
+    model_id: str | None = None,
+) -> llm.Route:
+    """The one provider this account's backend-side run completes on.
+
+    An account that named a box never reaches the backend's key: the named box (or,
+    when the agent row pins one, the pinned box — still a box, never a cloud provider)
+    answers, and a box that does not answer is a refusal. An account that named
+    nothing keeps the hosted product's precedence exactly as it was: the backend's
+    key, then the box its row pins, then the oldest box, then a refusal naming both
+    remedies.
+
+    Nothing here tries one provider and then the other: a run that silently changed
+    providers would also silently change whose servers hold the customers'
+    transcripts, which is the one thing this path exists to control. What an agent row
+    may say is WHICH box (`credential_id`) and which model on it — never a base URL or
+    a key, which stay whatever the connect stored.
+    """
+    if await default_credential_id(user_id) is not None:
+        doc = await _flagged_doc(user_id, credential_id)
+        await require_answered_endpoint(doc)
+        return llm.local_route(doc["base_url"], model_id or doc["model"], doc["api_key"])
+    if settings.ANTHROPIC_API_KEY:
+        return llm.anthropic_route()
+    if credential_id is not None:
+        doc = await local_endpoint_for_id(user_id, credential_id)
+    else:
+        doc = await local_credential(user_id)
+    if doc is None:
+        raise ProviderNotConfigured(
+            "Scoped curation requires the backend ANTHROPIC_API_KEY "
+            "or a connected local model endpoint"
+        )
+    await require_answered_endpoint(doc)
+    return llm.local_route(doc["base_url"], model_id or doc["model"], doc["api_key"])
+
+
+async def _flagged_doc(user_id: UUID, credential_id: UUID | None) -> dict:
+    """The doc of the box a flagged account dials: the pinned one if it names one,
+    else the default it marked. Both are endpoints, so no cloud path opens here."""
+    if credential_id is not None:
+        return await local_endpoint_for_id(user_id, credential_id)
+    return await default_local_endpoint(user_id)
+
+
 async def delete_endpoint(user_id: UUID, credential_id: UUID) -> None:
     """Disconnect exactly one local endpoint.
 
     Scoped to 'local' on purpose: an id is also how a key provider's row is
     addressable, and a route that disconnects boxes must not be able to take an
     Anthropic key with it.
+
+    Refused while the account names this box as its default: the pointer has nowhere
+    honest to go (the database refuses the DELETE too, by an FK with no
+    `ON DELETE SET NULL`), and clearing it here would be the quiet switch back to the
+    cloud the account turned off.
     """
+    if await default_credential_id(user_id) == credential_id:
+        raise DefaultEndpointInUse(
+            f"endpoint {credential_id} is this account's default model endpoint; "
+            "clear the default before disconnecting it"
+        )
     await get_pool().execute(
         "DELETE FROM user_agent_credentials WHERE id = $1 AND user_id = $2 AND provider = 'local'",
         credential_id,
@@ -609,8 +782,9 @@ async def resolve(
     `model_id` picks a model *within* the local provider's endpoint (the
     connect doc carries the default); naming one for any other provider fails
     loud — non-local credentials are a key, not an endpoint with a model list.
-    `credential_id` names WHICH local endpoint to dial. Without it, 'local' means
-    the oldest one connected; with it, exactly that box, and nothing else about
+    `credential_id` names WHICH local endpoint to dial. Without it, 'local' means the
+    oldest one connected — unless the account marked a default, which then names the
+    box for every turn it takes; with it, exactly that box, and nothing else about
     resolution changes.
 
     The pin arrives here as one value because a run has one endpoint, not one
@@ -626,6 +800,14 @@ async def resolve(
     if credential_id is not None:
         return await _pinned_auth(user_id, credential_id, prefer_provider, model_id)
 
+    # An account that marked a default answers here, ahead of the exec-mode branch,
+    # the preferred-provider branch, and the oldest-credential fallback below: the
+    # flag turns the cloud default off for that account, so creation order can never
+    # rescue one of its turns into a cloud credential, and `_managed` is unreachable
+    # from it (operator rulings R1, R5).
+    if await default_credential_id(user_id) is not None:
+        return await _default_auth(user_id, prefer_provider, model_id)
+
     # Local mode: a connected local endpoint runs on the machine's own pi —
     # its credential is self-contained. With nothing connected, fail loud
     # (STAS-131) instead of riding the machine's unauthenticated login; a
@@ -635,7 +817,10 @@ async def resolve(
         if local_cred is None:
             # The old silent CLAUDE fallback crashed on boxes without the
             # binary and masked the missing credential row (STAS-131).
-            raise NeedsAuth
+            raise NeedsAuth(
+                "this deployment execs agent turns locally (AGENT_EXEC_MODE=local), which needs "
+                "a connected local model endpoint: connect one under Settings, Cloud agent model"
+            )
         if prefer_provider in (None, "local"):
             return _local_auth(
                 local_cred, home=str(sprite_service.local_box_home()), model_override=model_id
@@ -653,12 +838,47 @@ async def resolve(
             return await _managed(user_id)
         # The agent explicitly picked a model the user hasn't connected — fail
         # loud rather than silently running a different harness.
-        raise NeedsAuth
+        raise NeedsAuth(
+            f"this agent pins the {prefer_provider} provider, which this account has not "
+            "connected: connect that credential or change the agent's model provider"
+        )
 
     cred = await _get_credential(user_id)
     if cred is not None:
         return _byo_auth(cred, model_id=model_id)
     return await _managed(user_id)
+
+
+async def _default_auth(
+    user_id: UUID, prefer_provider: str | None, model_id: str | None
+) -> RunAuth:
+    """Every turn of an account that marked a default: that box, or a refusal.
+
+    Three ways out of here and none of them is a cloud provider (ruling R1): the box
+    answers, or the account is told which conflict stands and how to lift it. The probe
+    is paid before the turn is accepted, exactly as the scoped lane pays it, so a beat
+    never dispatches a run onto a powered-off endpoint.
+    """
+    cred = await _default_credential(user_id)
+    # A sprite dials the stored base_url, so a LAN-only box is unreachable from Fly,
+    # and AGENT_EXEC_MODE is a deployment fact the account cannot change. Refusing the
+    # dispatch is the only honest answer: accepting one would put this account's turn on
+    # a machine that cannot reach its box (ruling 7).
+    if settings.AGENT_EXEC_MODE != "local":
+        raise ProviderNotConfigured(
+            f"this account defaults to its own local model endpoint, but this deployment "
+            f"execs agent turns on sprites (AGENT_EXEC_MODE={settings.AGENT_EXEC_MODE}) and "
+            "a sprite cannot reach a LAN-only address: run this stack with "
+            "AGENT_EXEC_MODE=local, or clear the account's default model endpoint"
+        )
+    if prefer_provider not in (None, "local"):
+        raise ProviderNotConfigured(
+            f"this agent pins the {prefer_provider} provider, but its account defaults to a "
+            "local model endpoint, which switches the cloud providers off for that account. "
+            "Unpin this agent's model provider, or clear the account's default model endpoint"
+        )
+    await require_answered_endpoint(_local_credential_doc(cred))
+    return _local_auth(cred, home=str(sprite_service.local_box_home()), model_override=model_id)
 
 
 async def _pinned_auth(
@@ -681,6 +901,11 @@ async def _pinned_auth(
         )
     if prefer_provider not in (None, "local"):
         raise ValueError(f"credential_id pins a local endpoint; it cannot run as {prefer_provider}")
+    if await default_credential_id(user_id) is not None:
+        # The account switched its cloud providers off, so a run about to dial a box
+        # proves that box answers first (ruling R1). An account with no default pays no
+        # new probe: nothing about its resolution changed.
+        await require_answered_endpoint(_local_credential_doc(cred))
     home = (
         str(sprite_service.local_box_home())
         if settings.AGENT_EXEC_MODE == "local"
@@ -692,7 +917,10 @@ async def _pinned_auth(
 async def _managed(user_id: UUID) -> RunAuth:
     """The managed agent: opencode on OpenRouter GLM, Pro only."""
     if not await billing_service.is_pro(user_id):
-        raise NeedsAuth
+        raise NeedsAuth(
+            "no agent credential is connected for this account and it is not on a managed "
+            "tier: connect a model credential or upgrade"
+        )
     key = settings.OPENROUTER_API_KEY
     if not key:
         # Names the setting it needs, because on an installation with no billing this
@@ -937,11 +1165,26 @@ def _local_auth(cred: dict, home: str = _SPRITE_HOME, model_override: str | None
     )
 
 
+async def _default_or_oldest_local_credential(user_id: UUID) -> dict | None:
+    """The local credential the models.json controls describe: the account's default
+    box when it marked one, the oldest box otherwise.
+
+    These controls read and write the config file a turn actually boots pi with, so
+    they follow the box that turn dials — the same reason :func:`local_credential`
+    does. Answering for a different box than the one the user selected would edit one
+    machine's config while the screen shows another's.
+    """
+    cred = await _default_credential(user_id)
+    if cred is not None:
+        return cred
+    return await _get_credential(user_id, "local")
+
+
 async def get_local_models_json(user_id: UUID) -> dict:
     """The effective models.json for the user's local endpoint: the stored
     override when present, else the synthesized default for the connected
     endpoint. Returns {models_json: str, stored: bool}."""
-    cred = await _get_credential(user_id, "local")
+    cred = await _default_or_oldest_local_credential(user_id)
     if cred is None:
         raise LookupError("local endpoint is not connected")
     doc = _local_credential_doc(cred)
@@ -966,11 +1209,11 @@ async def save_local_models_json(user_id: UUID, models_json: str) -> None:
     top-level "providers" object, or the save fails loud. pi itself is the
     rest of the validator — no field patching or normalization here.
 
-    The write names the row by id — the same default endpoint `_get_credential`
-    just read — because a `provider = 'local'` predicate would now stamp the one
+    The write names the row by id — the same default endpoint this reader just
+    resolved — because a `provider = 'local'` predicate would now stamp the one
     box's models.json onto every box the user connected.
     """
-    cred = await _get_credential(user_id, "local")
+    cred = await _default_or_oldest_local_credential(user_id)
     if cred is None:
         raise LookupError("local endpoint is not connected")
     try:
@@ -988,7 +1231,7 @@ async def save_local_models_json(user_id: UUID, models_json: str) -> None:
 
 async def reset_local_models_json(user_id: UUID) -> None:
     """Delete the stored override; the synthesized default returns."""
-    cred = await _get_credential(user_id, "local")
+    cred = await _default_or_oldest_local_credential(user_id)
     if cred is None:
         raise LookupError("local endpoint is not connected")
     await get_pool().execute(

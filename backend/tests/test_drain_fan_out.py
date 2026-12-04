@@ -415,7 +415,7 @@ async def test_two_slots_standing_at_one_seam_are_one_wall_not_two(client: Async
     )
     row = await agent_service.get_agent_by_id(agent_id)
     calibration = scoped_curation_service.curator_calibration
-    rate, _source = await calibration.price(calibration.key_from_configuration(row))
+    rate, _source = await calibration.price(await calibration.key_from_configuration(row))
     assert budget == scoped_curation_service.input_budget(
         agent_service.run_wall_seconds(row), rate
     ), "the seam was answered by something other than the row's own wall"

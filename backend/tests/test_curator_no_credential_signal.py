@@ -25,11 +25,13 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
+from cryptography.fernet import Fernet
 from httpx import AsyncClient
 
 from backend.config import settings
 from backend.database import get_pool
 from backend.services import (
+    agent_auth,
     agent_run_accounts,
     agent_service,
     memory_service,
@@ -40,6 +42,7 @@ from backend.tasks import agent_schedules
 from .conftest import FakeRedis
 from .test_agent_schedule_alerts import _capture_alerts
 from .test_curator import _auth, _register
+from .test_developer_platform import _developer
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +57,9 @@ def _run_lock_broker(monkeypatch: pytest.MonkeyPatch) -> None:
     faked on its own and the resolver stays untouched.
     """
     monkeypatch.setattr(sprite_agent_service, "_get_redis", lambda: FakeRedis())
+    # Two tests here store an endpoint credential, and credential storage is
+    # Fernet-encrypted; CI has no INTEGRATIONS_ENCRYPTION_KEY.
+    monkeypatch.setattr(settings, "INTEGRATIONS_ENCRYPTION_KEY", Fernet.generate_key().decode())
 
 
 def _self_host_profile(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -83,6 +89,15 @@ async def _make_due(agent: dict) -> None:
         agent["id"],
         datetime.now(UTC) - timedelta(minutes=5),
     )
+
+
+def _warning_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The beat's own WARNING lines, which are the signal a self-hoster reads."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "backend.tasks.agent_schedules" and r.levelno >= logging.WARNING
+    ]
 
 
 async def _outcome(agent_id: uuid.UUID) -> tuple[str | None, str | None]:
@@ -129,15 +144,22 @@ async def test_self_host_curator_is_skipped_on_every_tick(
 
 
 @pytest.mark.asyncio
-async def test_no_credential_skip_logs_a_warning_naming_both_remedies(
+async def test_no_credential_skip_logs_a_warning_naming_its_real_cause(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
-    """`docker compose logs` has to explain itself.
+    """`docker compose logs` has to explain itself, with the cause the site knew.
 
     A self-hoster's first stop is the container log, so the beat's own line is
     the one signal guaranteed to reach someone who never opens the Settings
     screen. INFO is buried in a beat that ticks every minute; the block has to
     be a WARNING and it has to name what to connect.
+
+    What it names here is a connected local model endpoint, NOT `ANTHROPIC_API_KEY`.
+    This lane is `agent_auth.resolve` under `AGENT_EXEC_MODE=local`, and that path never
+    reads the backend's key at all: the sentence this test replaced blamed a key the
+    lane could not have used, which is the misattribution ruling 11 removes. The
+    two-remedies wording keeps a home where it is true, in the scoped lane's refusal,
+    pinned by `test_scoped_lane_refusal_names_both_remedies` below.
     """
     _self_host_profile(monkeypatch)
     _, user_id = await _register(client)
@@ -146,12 +168,73 @@ async def test_no_credential_skip_logs_a_warning_naming_both_remedies(
     with caplog.at_level(logging.WARNING, logger="backend.tasks.agent_schedules"):
         assert await agent_schedules._run_due() == 0
 
-    said = [
-        r.getMessage()
-        for r in caplog.records
-        if r.name == "backend.tasks.agent_schedules" and r.levelno >= logging.WARNING
-    ]
-    assert any("no runnable model" in m and "ANTHROPIC_API_KEY" in m for m in said), said
+    said = _warning_lines(caplog)
+    assert any("no runnable model" in m and "local model endpoint" in m.lower() for m in said), said
+    assert not any("ANTHROPIC_API_KEY" in m for m in said), said
+
+
+@pytest.mark.asyncio
+async def test_scoped_lane_refusal_names_both_remedies(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """The two-remedies guarantee stays pinned, on the lane that has both remedies.
+
+    A scoped run is the one lane for which the backend's key really is a way out, so
+    this is where a stack with neither provider names both. Reached through the beat
+    with an UNFLAGGED curator whose workspace carries an External wiki, so it is not
+    entangled with the cross-account refusal a flagged account meets instead.
+    """
+    _self_host_profile(monkeypatch)
+    _api_key, _body, workspace = await _developer(client)
+    scope_uid = UUID(workspace["scope_user_id"])
+    curator = await agent_service.get_or_create_curator(scope_uid, wiki="external")
+    await _make_due(curator)
+
+    with caplog.at_level(logging.WARNING, logger="backend.tasks.agent_schedules"):
+        assert await agent_schedules._run_due() == 0
+
+    said = _warning_lines(caplog)
+    assert any(
+        "no runnable model" in m
+        and "ANTHROPIC_API_KEY" in m
+        and "local model endpoint" in m.lower()
+        for m in said
+    ), said
+
+
+@pytest.mark.asyncio
+async def test_a_dead_flagged_box_is_blamed_on_the_box(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """The account switched the cloud off; the log must not blame the cloud for it.
+
+    A flagged account whose box is down is the state ruling R1 is about: the lane
+    refuses and names that `base_url`, and the row still reads `skipped_no_credential`
+    with a NULL `last_run_error` (ruling 12: a designed skip is not a failed run).
+    `ANTHROPIC_API_KEY` is set here on purpose -- it is the answer a fallback would
+    have taken, and it appears nowhere in what the beat says.
+    """
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-test-key")
+    monkeypatch.setattr(settings, "AGENT_EXEC_MODE", "local")
+    _, user_id = await _register(client)
+    box = "http://box-down.lan:9/v1"
+    credential_id = await agent_auth.store_credential(
+        user_id,
+        "local",
+        "endpoint",
+        agent_auth.local_endpoint_secret(box, "qwen", 32768),
+        name="box-down",
+    )
+    await agent_auth.set_default_local_credential(user_id, credential_id)
+    agent = await _scheduled_curator_with_work(user_id)
+
+    with caplog.at_level(logging.WARNING, logger="backend.tasks.agent_schedules"):
+        assert await agent_schedules._run_due() == 0
+
+    said = _warning_lines(caplog)
+    assert any("no runnable model" in m and box in m for m in said), said
+    assert not any("ANTHROPIC_API_KEY" in m for m in said), said
+    assert await _outcome(agent["id"]) == ("skipped_no_credential", None)
 
 
 @pytest.mark.asyncio

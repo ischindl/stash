@@ -796,7 +796,7 @@ async def drain_budget_of(agent: dict) -> int:
     from . import agent_service, curator_calibration, scoped_curation_service
 
     rate, _source = await curator_calibration.price(
-        curator_calibration.key_from_configuration(agent)
+        await curator_calibration.key_from_configuration(agent)
     )
     return scoped_curation_service.input_budget(agent_service.run_wall_seconds(agent), rate)
 
@@ -844,7 +844,7 @@ async def _personal_price_of(agent: dict) -> _PersonalPrice | None:
     """
     from . import agent_service, curator_calibration, scoped_curation_service
 
-    key = curator_calibration.key_from_configuration(agent)
+    key = await curator_calibration.key_from_configuration(agent)
     rate, source = await curator_calibration.price(key)
     wall = agent_service.run_wall_seconds(agent)
     write_share = min(PERSONAL_WRITE_RESERVE_SECONDS, wall / 2)

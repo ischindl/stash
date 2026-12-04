@@ -13,6 +13,7 @@ const deleteLocalEndpoint = vi.fn();
 const disconnectAgentCredential = vi.fn();
 const setEndpointThinking = vi.fn();
 const setEndpointContextWindow = vi.fn();
+const setDefaultLocalEndpoint = vi.fn();
 
 // Mocked at the module boundary on purpose: the two PROBE_ONLY_MODEL pins below
 // read the arguments that actually leave this component, which is the only place
@@ -30,6 +31,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     disconnectAgentCredential: (...args: unknown[]) => disconnectAgentCredential(...args),
     setEndpointThinking: (...args: unknown[]) => setEndpointThinking(...args),
     setEndpointContextWindow: (...args: unknown[]) => setEndpointContextWindow(...args),
+    setDefaultLocalEndpoint: (...args: unknown[]) => setDefaultLocalEndpoint(...args),
   };
 });
 
@@ -51,15 +53,18 @@ const SECOND = {
   context_window: 245760,
   models: ["gemma3:4b"],
 };
-// The server names only one endpoint's key — the one an unpinned run resolves to,
-// which is the OLDEST connected row. Nothing else in the UI may show a key. The doc
-// carries the box's reasoning level too, because the row has to display what is stored.
+// The server names only one endpoint's key — the one a run resolves to by default, which
+// is the row the account marked or, while it has marked none, the OLDEST connected row.
+// Nothing else in the UI may show a key. The doc names the row it came from because two
+// rows can carry one address and the address cannot say which one the key belongs to. The
+// box's reasoning level travels with it too, because the row has to display what is stored.
 const DEFAULT_DOC = {
   base_url: FIRST.base_url,
   model: "llama3.1:8b",
   api_key: "sk-local-42",
   thinking: "off",
   context_window: FIRST.context_window,
+  credential_id: FIRST.id,
 };
 
 function status(over: Partial<ModelEndpointsStatus> = {}): ModelEndpointsStatus {
@@ -67,6 +72,7 @@ function status(over: Partial<ModelEndpointsStatus> = {}): ModelEndpointsStatus 
     connected: ["local"],
     endpoints: [FIRST, SECOND],
     local: DEFAULT_DOC,
+    default_credential_id: null,
     thinking_levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
     ...over,
   };
@@ -121,6 +127,7 @@ beforeEach(() => {
   deleteLocalEndpoint.mockResolvedValue({ ok: true, connected: ["local"] });
   disconnectAgentCredential.mockResolvedValue([]);
   setEndpointContextWindow.mockResolvedValue({ ok: true, context_window: 24576 });
+  setDefaultLocalEndpoint.mockImplementation(async (id: string | null) => ({ ok: true, default_credential_id: id }));
 });
 
 describe("AgentModelSection local endpoint list", () => {
@@ -978,5 +985,138 @@ describe("AgentModelSection per-endpoint context window", () => {
     expect(parseWindow("-4096")).toBeNull();
     expect(parseWindow("32k")).toBeNull();
     expect(parseWindow("1e32768")).toBeNull();
+  });
+});
+
+// The default box is the account's own model answering for its own lanes, so these pin
+// the three ways this screen could lie about it: a mark shown that no server ever
+// confirmed, a click that never reached the one route that writes it, and a sentence that
+// overclaims what the mark moves. The mark is exclusive across rows, which is why one
+// row's write changes what another row shows.
+describe("AgentModelSection default endpoint", () => {
+  function rowOf(name: string): HTMLElement {
+    return screen.getByText(name).closest("li") as HTMLElement;
+  }
+
+  function defaultButton(row: HTMLElement) {
+    return within(row).getByRole("button", { name: /^(Make|Clear) default box for / });
+  }
+
+  it("offers the mark on every row and carries it on none while the account has marked none", async () => {
+    renderSection();
+    await screen.findByText("box-two");
+
+    for (const name of ["box-one", "box-two"]) {
+      const button = defaultButton(rowOf(name));
+      expect(button.getAttribute("aria-pressed")).toBe("false");
+      expect(button.textContent).toBe("Make default box");
+    }
+  });
+
+  it("carries the mark on the row the server reported and offers the other row the mark", async () => {
+    listModelEndpoints.mockResolvedValue(status({ default_credential_id: SECOND.id }));
+    renderSection();
+    await screen.findByText("box-two");
+
+    expect(defaultButton(rowOf("box-two")).getAttribute("aria-pressed")).toBe("true");
+    expect(defaultButton(rowOf("box-two")).textContent).toBe("Default box — clear");
+    expect(defaultButton(rowOf("box-one")).getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("writes the clicked row's id and nothing beside it, then carries the server's answer", async () => {
+    renderSection();
+    await screen.findByText("box-two");
+
+    fireEvent.click(defaultButton(rowOf("box-two")));
+
+    await waitFor(() => expect(setDefaultLocalEndpoint).toHaveBeenCalledWith("cred-2"));
+    // One route, one field: nothing about the box's address, key or size travels.
+    expect(setDefaultLocalEndpoint.mock.calls.length).toBe(1);
+    // The row the server named now reads as marked, and the other one stops claiming it.
+    await waitFor(() =>
+      expect(defaultButton(rowOf("box-two")).getAttribute("aria-pressed")).toBe("true"),
+    );
+    expect(defaultButton(rowOf("box-one")).getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("clears the mark through the same route with null", async () => {
+    listModelEndpoints.mockResolvedValue(status({ default_credential_id: FIRST.id }));
+    renderSection();
+    await screen.findByText("box-one");
+
+    fireEvent.click(defaultButton(rowOf("box-one")));
+
+    await waitFor(() => expect(setDefaultLocalEndpoint).toHaveBeenCalledWith(null));
+    await waitFor(() =>
+      expect(defaultButton(rowOf("box-one")).getAttribute("aria-pressed")).toBe("false"),
+    );
+  });
+
+  it("keeps the mark where it was and shows the server's own words when the write is refused", async () => {
+    setDefaultLocalEndpoint.mockRejectedValue(new ApiError(404, '{"detail":"no such endpoint"}'));
+    listModelEndpoints.mockResolvedValue(status({ default_credential_id: FIRST.id }));
+    renderSection();
+    await screen.findByText("box-one");
+
+    const row = rowOf("box-one");
+    fireEvent.click(defaultButton(row));
+
+    // The refusal is the server's sentence, the mark stays on the row that held it, and
+    // the button stays clickable: a failed write must not read as a cleared default.
+    await waitFor(() => expect(within(row).getByText(/no such endpoint/)).toBeDefined());
+    expect(defaultButton(row).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("says which lanes the mark moves and which it leaves on the server", async () => {
+    renderSection();
+    await screen.findByText("box-two");
+
+    // Said once for the panel rather than once per row, and it names what is NOT moved:
+    // embedding a claim the backend does not honour here would be an overclaim.
+    const blurb = screen.getByText(/Marking a default moves this account onto that box/);
+    expect(blurb.textContent).toMatch(/curator passes/);
+    expect(blurb.textContent).toMatch(/ask-the-stash/);
+    expect(blurb.textContent).toMatch(/session titles/);
+    expect(blurb.textContent).toMatch(/refuse rather than fall back/);
+    expect(blurb.textContent).toMatch(/does not change how\s*\n?\s*your content is embedded/);
+    expect(blurb.textContent).toMatch(/does not move a turn this deployment runs on a/);
+  });
+
+  it("names a default box that is not answering as the refusal it is", async () => {
+    listModelEndpoints.mockResolvedValue(
+      status({
+        default_credential_id: FIRST.id,
+        endpoints: [{ ...FIRST, models: [], probe_error: "connection refused" }, SECOND],
+      }),
+    );
+    renderSection();
+    await screen.findByText("box-one");
+
+    const row = rowOf("box-one");
+    expect(within(row).getByText(/default box and it is not answering/)).toBeDefined();
+    // The other row keeps its own verdict and borrows none of this one's complaint.
+    expect(within(rowOf("box-two")).queryByText(/not answering/)).toBeNull();
+  });
+
+  it("attributes the revealed key to the row the server named when two rows share one address", async () => {
+    // `connect` appends, so one address can be stored twice. The reveal follows the row
+    // id the server reported, never the base URL, or a key shows on a row that does not
+    // hold it.
+    const twin = { ...SECOND, base_url: FIRST.base_url };
+    listModelEndpoints.mockResolvedValue(
+      status({
+        endpoints: [FIRST, twin],
+        local: { ...DEFAULT_DOC, credential_id: twin.id },
+      }),
+    );
+    renderSection();
+    await screen.findByText("box-two");
+
+    const reveal = screen.getAllByRole("button", { name: "Show key" });
+    expect(reveal).toHaveLength(1);
+    expect(reveal[0]!.closest("li")?.textContent).toContain("box-two");
+
+    fireEvent.click(reveal[0]!);
+    expect(await screen.findByText(/sk-local-42/)).toBeDefined();
   });
 });

@@ -2325,7 +2325,7 @@ async def test_one_run_drains_a_document_larger_than_its_budget_in_committed_pas
     assert first_pass["price_source"] == "seed"
     assert float(first_pass["priced_seconds_per_character"]) == round(
         curation.curator_calibration.seed_for(
-            curation.curator_calibration.key_from_configuration(agent)
+            await curation.curator_calibration.key_from_configuration(agent)
         ),
         4,
     )

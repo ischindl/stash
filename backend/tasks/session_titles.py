@@ -5,7 +5,6 @@ from __future__ import annotations
 from uuid import UUID
 
 from ..celery_app import celery
-from ..config import settings
 from ..database import get_pool
 from ..services import session_title_service
 from ._celery_helpers import run_async
@@ -74,13 +73,20 @@ def _source_text(events: list[dict]) -> str:
     return "\n".join(parts)[:MAX_SOURCE_CHARS]
 
 
-async def _generate_title(source: str) -> str:
-    from anthropic import AsyncAnthropic
+async def _generate_title(owner_user_id: UUID, source: str) -> str:
+    """The title, from whichever provider answers for THIS owner.
 
-    client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
-    response = await client.messages.create(
-        model=settings.ANTHROPIC_FAST_MODEL,
-        max_tokens=48,
+    A title is built out of the account's own transcript, so a flagged owner's titles
+    travel to the box they named: leaving this lane on the backend's key would make the
+    account default's claim false exactly where a customer's own words cross the wire.
+    An owner who marked nothing gets the deployment's provider through the same Route,
+    with the same model, the same 48-token ceiling and the same words as before.
+    """
+    from ..services import agent_auth, llm
+
+    route = await agent_auth.account_route(owner_user_id)
+    turn = await route.complete(
+        tier=llm.ModelTier.FAST,
         system=(
             "You are given the transcript of a coding-agent session inside "
             "<transcript> tags. Write a concise title for it: 3 to 8 words "
@@ -91,11 +97,10 @@ async def _generate_title(source: str) -> str:
             "the word session. Return only the title text."
         ),
         messages=[{"role": "user", "content": f"<transcript>\n{source}\n</transcript>"}],
+        tools=[],
+        max_tokens=48,
     )
-    text = "\n".join(
-        block.text for block in response.content if getattr(block, "type", "") == "text"
-    )
-    return _clean_title(text)
+    return _clean_title(turn.text)
 
 
 async def _generate_for_session(owner_user_id: UUID, session_id: str) -> str:
@@ -125,11 +130,11 @@ async def _generate_for_session(owner_user_id: UUID, session_id: str) -> str:
     if not source:
         return "empty"
 
-    if not settings.ANTHROPIC_API_KEY:
+    if not await session_title_service.title_lane_configured(owner_user_id):
         return "unconfigured"
 
     status = "generated"
-    title = await _generate_title(source)
+    title = await _generate_title(owner_user_id, source)
     if not title:
         # The model replied to the transcript instead of titling it and the
         # output was rejected. Cache the deterministic event-derived title so
@@ -159,9 +164,6 @@ def generate_session_title(owner_user_id: str, session_id: str) -> str:
 
 
 async def _reconcile_missing() -> int:
-    if not settings.ANTHROPIC_API_KEY:
-        return 0
-
     pool = get_pool()
     rows = await pool.fetch(
         """
@@ -179,9 +181,22 @@ async def _reconcile_missing() -> int:
         """,
         RECONCILE_BATCH_SIZE,
     )
+    # The gate moved from the whole sweep to each owner. Reading the backend's key once
+    # here decided the sweep for every account, so a flagged account on a keyless box was
+    # skipped forever, and it would keep an account that named a box off its own provider.
+    enqueued = 0
     for row in rows:
-        generate_session_title.delay(str(row["owner_user_id"]), row["session_id"])
-    return len(rows)
+        owner = UUID(str(row["owner_user_id"]))
+        # The gate stays unprobed on purpose, and a flagged owner whose box is off is
+        # therefore still enqueued every sweep: the predicate behind it never knocks (see
+        # `session_title_service.title_lane_configured`), and a box that is down owes the
+        # generator's loud refusal, not a sweep that quietly stops offering titles to the
+        # one account that asked for them. The batch limit is what bounds that churn.
+        if not await session_title_service.title_lane_configured(owner):
+            continue
+        generate_session_title.delay(str(owner), row["session_id"])
+        enqueued += 1
+    return enqueued
 
 
 @celery.task(name="backend.tasks.session_titles.reconcile_missing")

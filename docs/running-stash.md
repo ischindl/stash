@@ -109,7 +109,9 @@ Before starting:
   doing it: what the platform does not pay for is not metered. A key that IS set is
   the provider instead, and a connected endpoint is then never consulted, so a run
   never changes provider halfway through and with it the machine that holds your
-  customers' material. With neither, every scheduled curator skips
+  customers' material -- for an account that has marked no default box of its own
+  (see the "default model endpoint" bullet below), which is the one case where this
+  order is not the whole story. With neither, every scheduled curator skips
   every tick — the backend logs `no runnable model` at WARNING and each curator
   row reads `No model connected` until a model exists.
 - An agent or curator turn that runs its shell on your machine dials your own API at
@@ -135,6 +137,46 @@ Before starting:
   below the 2048-token floor the service enforces, refuses `alembic upgrade head` naming that
   row's id instead of being clamped to a guess: fix the file or the number and run the upgrade
   again.
+- An account can mark one of its connected local endpoints as its **default model
+  endpoint** (Settings, Cloud agent model, "Make default box"; the API is
+  `PUT /api/v1/me/agent-credentials/default`, and the mark is reported back as
+  `default_credential_id`). The mark is one stored pointer on the user row, and while
+  it is set it does not merely prefer that box, it switches the platform's provider off
+  for that account: its folder and project curator lanes - including those of a scoped
+  developer workspace it owns - its agent turns, ask-the-stash, its session titles and
+  its memory-demo copy are all completed by that box, and none of them falls
+  back to `ANTHROPIC_API_KEY` when the box is not answering. A box that is off is a
+  refusal that names the box and the transport's own reason, on every one of those
+  lanes, and the curator's tick logs that sentence rather than blaming a key. The box
+  cannot be disconnected while it is marked, by the route or by the database. A
+  session title asks the same question the same way, so an untitled session of a
+  flagged owner keeps its deterministic title while the box is off: the reconcile
+  sweep still offers that session, the generator answers with the box's own refusal,
+  and no title is ever completed by a cloud provider.
+  What the mark does NOT move, and no flag moves it either:
+  - Embeddings stay on the deployment's provider chain (OpenAI, then HuggingFace, then
+    local, picked at first use by which keys the process holds): the embedder is one
+    object built from the process's environment, not a choice a request can make, and
+    every vector lands in a `vector(384)` column that accounts share - two providers'
+    vectors would have to be comparable inside one column, and they are not. The
+    residual is named plainly: on a deployment that holds an `OPENAI_API_KEY` (hosted
+    prod does), a flagged account's own content is still embedded through OpenAI even
+    though nothing else about that account reaches a cloud provider. Moving it is a
+    schema change plus re-embedding every vector in the eight-plus tables that carry
+    one, not a flag read.
+  - A turn this deployment execs on a cloud computer (`AGENT_EXEC_MODE`, a deployment
+    fact no account can change) refuses a marked default outright: a sprite dials the
+    stored address and cannot reach a LAN-only box. Run the stack with
+    `AGENT_EXEC_MODE=local`, or clear the mark.
+  - The two answers that are not one account's to route: the shared-wiki curator's
+    external-wiki lane and the workspace Memory lane read material mixed across every
+    end user, so they refuse for a flagged account instead of sending other people's
+    material to one member's box, and the single-sign-on business chat has no account
+    behind it at all.
+  - Per-token streaming of a tool-using answer stays an Anthropic affordance. A box
+    behind the OpenAI wire hands a round back whole, so an account on its own box sees
+    each round arrive as one block of text; the tools, their results, and the order they
+    arrive in are the same on both.
 - Leave `STRIPE_SECRET_KEY` unset and this installation evaluates no plan anywhere.
   Billing exists only while that key is set. Without it there is nothing to charge, so
   there is no plan to enforce: no cap on connected accounts, no monthly curator
