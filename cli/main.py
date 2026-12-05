@@ -6670,6 +6670,14 @@ def _upload_health_label(snapshot: list[dict]) -> str:
             suffix = f", {queued} queued" if queued else ""
             labels.append(f"{item['label']} failing{suffix}")
         return "; ".join(labels)
+    # 2026-11-30: without this branch a plugin that stopped running weeks ago read
+    # as "no upload attempts recorded yet" — see `upload_status.STALE_AFTER_SECONDS`.
+    stale = [item for item in snapshot if item.get("health") == "stale"]
+    if stale:
+        return "; ".join(
+            f"{item['label']} stale (last attempt {_format_age(item.get('last_seen_at'))})"
+            for item in stale
+        )
     if all(item.get("health") == "ok" for item in snapshot):
         return "ok"
     return "no upload attempts recorded yet"
@@ -6703,6 +6711,12 @@ def status_cmd(as_json: bool = typer.Option(False, "--json")):
             health_label = "[green]ok[/green]"
         elif health == "failing":
             health_label = "[red]failing[/red]"
+        elif health == "stale":
+            # The age is the diagnosis: a stale row is an integration that stopped
+            # running, not one whose next upload will fail.
+            health_label = (
+                f"[yellow]stale[/yellow] [dim]{_format_age(item.get('last_seen_at'))}[/dim]"
+            )
         else:
             health_label = "[dim]unknown[/dim]"
         table.add_row(
@@ -6715,6 +6729,10 @@ def status_cmd(as_json: bool = typer.Option(False, "--json")):
         )
 
     console.print(table)
+    console.print(
+        "[dim]Stale means no hook has run in over a week: the integration is not "
+        "reporting, so its last result is history.[/dim]"
+    )
     console.print("\n[dim]Status is local to this machine and updates when agent hooks run.[/dim]")
 
 

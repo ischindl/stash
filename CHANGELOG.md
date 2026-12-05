@@ -124,6 +124,16 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Changed
 
+- `stash status` no longer calls a dead integration a failing one. A record whose last
+  attempt is older than a week now reports `health: "stale"` with its age, where it used to
+  report `failing`. On the founder's own machine the only row `stash status` printed was
+  `{"agent": "opencode", "health": "failing", "consecutive_failures": 15}` whose
+  `last_attempt_at` decoded to 65.4 days earlier — an integration that had not run in over two
+  months, wearing the same face as one that broke minutes ago, and named for a remedy that was
+  the wrong one. A hook stamps an attempt on every dispatch, so a week of silence means the
+  hook is not running: the record is still shown, with how long ago it was written, and nothing
+  clears it. Events still sitting in a plugin's queue outrank staleness and stay `failing`,
+  because a queue is present tense.
 - A curator's pass now carries what its wall can actually pay for. How much input one
   pass reads was priced from one constant pair measured once, on one box, in September;
   nothing read a later measurement back. On the founder's own machine the log line
@@ -340,6 +350,22 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Fixed
 
+- `stash ls` that the server could not answer in time now ends with an error naming itself.
+  Measured on the founder's machine: `GET /api/v1/me/sources/tree` answered in 26.5 s / 26.7 s
+  / 28.2 s / 30.1 s / 31.5 s / 32.3 s / 43.1 s — a p50 of 30.1 s — against the 30 s the CLI is
+  allowed to wait, while that same server answered `/api/v1/users/me` in 18 ms and
+  `/api/v1/me/tree` in 29 ms. So the endpoint was the slow side, not the allowance too tight,
+  and the route's own 18 s budget never applied to it. The cost was in the sessions folder:
+  one scope-wide aggregate over every event of every session (5,007,499 rows over 3,356
+  sessions) measured 26.62 s on its own, spent producing labels for the 3,306 sessions the
+  tree then hides. It now reads the newest 50 sessions straight off `sessions` and their count
+  in one more query — the same SQL measured 0.54 s warm — so the listing's cost no longer grows
+  with the scope, and the `+3,306 more` it prints is still the true remainder. If a route is
+  still too slow, the CLI now says so instead of dying: `Error [0]: GET
+  /api/v1/me/sources/tree?depth=2 timed out: the server did not answer within 30 s. …` with the
+  internal-error exit code, naming the operation, the seconds, and what to do about it, where
+  the released CLI printed a raw `httpx.ReadTimeout` traceback and exited 1. A transcript upload
+  that stalls once is still retried.
 - A key Stash stores for one model box can no longer be handed to a turn that dials a different
   box. The gap was at the export, not at the connect form: a stored endpoint row carries its own
   address, and a user who saved their own `models.json` in Settings had those bytes written to the

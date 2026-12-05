@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from cli import client as client_module
-from cli.client import StashClient
+from cli.client import StashClient, StashTimeoutError
 
 
 class _FakeResponse:
@@ -44,6 +44,26 @@ def test_upload_transcript_retries_transient_transport_error(monkeypatch, tmp_pa
     transcript = tmp_path / "session.jsonl"
     transcript.write_text("{}\n")
     c, calls = _make_client(monkeypatch, [httpx.ReadError("blip"), _FakeResponse()])
+
+    result = c.upload_transcript(
+        session_id="s1",
+        transcript_path=transcript,
+        agent_name="claude",
+    )
+
+    assert result == {"imported": 1}
+    assert len(calls) == 2
+
+
+def test_upload_transcript_retries_a_timeout_it_would_otherwise_report(monkeypatch, tmp_path):
+    """`_request` turns a read timeout into a reportable `StashTimeoutError`, and an
+    upload must still retry it: a transcript upload that stalled once is exactly as
+    resendable as one whose connection dropped (the server skips a session it already
+    has), so the wrapping may not retire the retry this file exists for."""
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("{}\n")
+    stall = StashTimeoutError("POST /api/v1/me/transcripts", 120)
+    c, calls = _make_client(monkeypatch, [stall, _FakeResponse()])
 
     result = c.upload_transcript(
         session_id="s1",

@@ -933,23 +933,41 @@ async def test_session_list_does_not_leak_unshared_sessions(pool):
         pool, scope, owner, session_id="secret-sess", content="secret transcript"
     )
 
+    # `session_tree_preview` is the capped listing `stash ls` reads instead. It is
+    # a separate query built the same way (same `readable_content_condition`), so a
+    # cap that ignored the predicate would leak through a path the listing above
+    # does not guard — assert both spellings on the same fixture.
+    def preview_ids(rows_and_total):
+        rows, total = rows_and_total
+        return ([r["session_id"] for r in rows], total)
+
     # Nothing shared yet: friend sees none of the owner's sessions.
     assert await memory_service.list_scope_sessions(scope, friend) == []
+    assert preview_ids(await memory_service.session_tree_preview(scope, friend, 50)) == ([], 0)
 
     # Sharing an UNRELATED page widens friend's accessible-scope prefilter to
     # include the owner — but must still not surface the owner's sessions.
     page = await _make_page(pool, scope, owner)
     await _share(pool, scope, "page", page, friend, "read", by=owner)
     assert await memory_service.list_scope_sessions(scope, friend) == []
+    assert preview_ids(await memory_service.session_tree_preview(scope, friend, 50)) == ([], 0)
 
     # The owner always sees their own session; sharing the session itself is
     # what surfaces it to the friend.
     owner_rows = await memory_service.list_scope_sessions(scope, owner)
     assert [r["session_id"] for r in owner_rows] == ["secret-sess"]
+    assert preview_ids(await memory_service.session_tree_preview(scope, owner, 50)) == (
+        ["secret-sess"],
+        1,
+    )
 
     await _share(pool, scope, "session", session_row, friend, "read", by=owner)
     friend_rows = await memory_service.list_scope_sessions(scope, friend)
     assert [r["session_id"] for r in friend_rows] == ["secret-sess"]
+    assert preview_ids(await memory_service.session_tree_preview(scope, friend, 50)) == (
+        ["secret-sess"],
+        1,
+    )
 
 
 @pytest.mark.asyncio

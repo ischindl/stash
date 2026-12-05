@@ -13,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-from cli.exit_codes import ATTRIBUTION_ERROR_STATUS
+from cli.exit_codes import ATTRIBUTION_ERROR_STATUS, TRANSPORT_ERROR_STATUS
 from stashai import release
 from stashvfs import VfsClientError
 
@@ -25,6 +25,33 @@ class StashError(VfsClientError):
 
     def __str__(self) -> str:
         return f"[{self.status_code}] {self.detail}"
+
+
+class StashTimeoutError(StashError):
+    """A request the server never answered inside the CLI's wait allowance.
+
+    Its own type because a timeout is the one transport fault a caller may want
+    to retry (`upload_transcript` does) while still wanting the surfaced message
+    below — so it needs a name that survives the wrapping into `StashError`.
+
+    Measured 2026-11-30: `GET /api/v1/me/sources/tree` (what `stash ls` calls)
+    answered in 26.5 / 26.7 / 28.2 / 30.1 / 31.5 / 32.3 / 43.1 s — a p50 of 30.1 s
+    — against the 30 s allowance below, on a host whose other routes answered in
+    10-29 ms. The released CLI (0.1.491) catches no timeout on this path at all,
+    so the run died as a raw `httpx.ReadTimeout` traceback exiting 1: no
+    operation named, no allowance named, no remedy.
+    """
+
+    def __init__(self, operation: str, timeout_seconds: float):
+        super().__init__(
+            TRANSPORT_ERROR_STATUS,
+            f"{operation} timed out: the server did not answer within "
+            f"{timeout_seconds:g} s. Retry, or narrow the command (list one "
+            "source instead of everything). When it repeats, that route is "
+            "slower than the CLI is allowed to wait — a server-side latency "
+            "defect, not a network one.",
+        )
+        self.timeout_seconds = timeout_seconds
 
 
 # Page size when the VFS walks a source's entries. Callers page with the
@@ -180,6 +207,15 @@ class StashClient:
         timed_url = self._timed_url(path, kwargs)
         try:
             resp = self._http.request(method, path, headers=headers, **kwargs)
+        except httpx.TimeoutException as e:
+            # Listed before the HTTPError arm it also matches: an unanswered
+            # request is the one failure whose message has to carry the
+            # operation and the allowance, because httpx's own text ("The read
+            # operation timed out") names neither.
+            self._report_timing(method, timed_url, started, None)
+            raise StashTimeoutError(
+                f"{method} {timed_url}", self._read_timeout_seconds(kwargs)
+            ) from e
         except httpx.HTTPError as e:
             # The timing of a request that never answered is the number the
             # instrument exists to capture, so it is reported before re-raising.
@@ -195,6 +231,16 @@ class StashClient:
                 detail = resp.text
             raise StashError(resp.status_code, detail)
         return resp
+
+    def _read_timeout_seconds(self, kwargs: dict) -> float:
+        """The read allowance this one request was given: a per-call number
+        (uploads) overrides the client default (`REQUEST_TIMEOUT_SECONDS`, which
+        httpx wraps into a `Timeout`). `_sse`'s `read=None` stream is the only
+        request with no read allowance and it never comes through here."""
+        timeout = kwargs.get("timeout", self._http.timeout)
+        if isinstance(timeout, httpx.Timeout):
+            timeout = timeout.read
+        return float(timeout)
 
     # The URL argument is named `url`, not `path`, so callers can pass a query
     # param literally named "path" (the source VFS does) without a kwarg clash.
@@ -677,7 +723,7 @@ class StashClient:
                 if result.get("trace_sync_error"):
                     raise StashError(422, f"Trace sync failed: {result['trace_sync_error']}")
                 return result
-            except httpx.TransportError:
+            except (httpx.TransportError, StashTimeoutError):
                 if attempt == 2:
                     raise
                 time.sleep(1 + attempt)

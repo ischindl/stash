@@ -2179,9 +2179,14 @@ def _finalize_tree(children: dict[str, dict], per_dir: int) -> list[dict]:
     return nodes
 
 
-def _capped_flat_tree(entries: list[dict], per_dir: int) -> list[dict]:
+def _capped_flat_tree(entries: list[dict], per_dir: int, total: int) -> list[dict]:
+    """Render at most `per_dir` nodes, marking how many `total` items hid.
+
+    `total` is how many items exist, not how many `entries` holds: the sessions
+    folder is read capped (see `memory_service.session_tree_preview`), so the
+    listing that needs the honest `+N more` cannot count its own remainder."""
     nodes = entries[:per_dir]
-    hidden = len(entries) - per_dir
+    hidden = total - per_dir
     if hidden > 0:
         nodes.append({"name": "", "kind": "truncated", "hidden": hidden})
     return nodes
@@ -2272,7 +2277,7 @@ async def _provider_tree_node(
         node["sync_status"] = members[0]["sync_status"]
         node["last_synced_at"] = members[0]["last_synced_at"]
     else:
-        node["tree"] = _capped_flat_tree(children, per_dir)
+        node["tree"] = _capped_flat_tree(children, per_dir, len(children))
 
     if gaps:
         why = gaps[0][3] if all(gap[3] == gaps[0][3] for gap in gaps) else "did not answer"
@@ -2301,14 +2306,21 @@ async def sources_tree(
     """Every source the user can see, each with a nested entry tree — one call
     renders the whole scope as a filesystem (`stash ls`)."""
     from .files_tree_service import list_scope_pages
-    from .memory_service import list_scope_sessions
+    from .memory_service import session_tree_preview
 
     depth = max(1, min(depth, 10))
     # The route's one clock, started before any of its work, so the caller that
     # gave us 30 s never waits longer than the 18 s this route promised.
     deadline = asyncio.get_running_loop().time() + TREE_ROUTE_BUDGET_SECONDS
     pages = await list_scope_pages(owner_user_id, user_id)
-    sessions = await list_scope_sessions(owner_user_id, user_id)
+    # The sessions folder is capped by `_capped_flat_tree`, so the scope-wide event
+    # aggregate `list_scope_sessions` performs was spent labelling rows this route
+    # then throws away — 26.62 s of the 32 s p50 that put `stash ls` past the CLI's
+    # 30 s. The preview reads the newest `per_dir` sessions off `sessions` and the
+    # hidden count off their rows, so the `+N more` stays exact. Newest-first comes
+    # from the stored `sessions.last_event_at` here and from `MAX(created_at)` in the
+    # full listing; the two agree because the column is written with every event.
+    session_preview, session_total = await session_tree_preview(owner_user_id, user_id, per_dir)
     out = [
         {
             "source": NATIVE_FILES,
@@ -2317,6 +2329,7 @@ async def sources_tree(
             "tree": _capped_flat_tree(
                 [{"name": p["name"], "kind": "page", "ref": str(p["id"])} for p in pages],
                 per_dir,
+                len(pages),
             ),
         },
         {
@@ -2330,9 +2343,10 @@ async def sources_tree(
                         "kind": "session",
                         "ref": s["session_id"],
                     }
-                    for s in sessions
+                    for s in session_preview
                 ],
                 per_dir,
+                session_total,
             ),
         },
     ]

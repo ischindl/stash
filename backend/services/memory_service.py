@@ -632,11 +632,8 @@ async def list_scope_sessions(owner_user_id: UUID, user_id: UUID) -> list[dict]:
         "  WHERE ht.owner_user_id = $1 "
         "    AND ht.session_id IS NOT NULL "
         "    AND NULLIF(BTRIM(ht.content), '') IS NOT NULL "
-        "  ORDER BY ht.owner_user_id, ht.session_id, CASE "
-        "    WHEN ht.event_type IN ('user_message', 'user_prompt', 'prompt', 'message', 'user') THEN 0 "
-        "    WHEN ht.event_type IN ('assistant_message', 'assistant') THEN 1 "
-        "    ELSE 2 "
-        "  END, ht.created_at, ht.id "
+        f"  ORDER BY ht.owner_user_id, ht.session_id, {_title_source_preference('ht')}, "
+        "ht.created_at, ht.id "
         ") "
         "SELECT h.session_id, "
         "       rs.id::text AS id, "
@@ -670,6 +667,76 @@ async def list_scope_sessions(owner_user_id: UUID, user_id: UUID) -> list[dict]:
         if not session["user_name"]:
             raise RuntimeError(f"Session {session['session_id']} has no author display_name")
     return sessions
+
+
+# Which event of a session labels it: a real user turn first, then the assistant's,
+# then anything with text. One spelling because `list_scope_sessions` and
+# `session_tree_preview` must label a session identically.
+def _title_source_preference(alias: str) -> str:
+    return (
+        f"CASE WHEN {alias}.event_type IN "
+        "('user_message', 'user_prompt', 'prompt', 'message', 'user') THEN 0 "
+        f"WHEN {alias}.event_type IN ('assistant_message', 'assistant') THEN 1 "
+        f"ELSE 2 END"
+    )
+
+
+# Measured 2026-11-30 on the host that runs this route: `list_scope_sessions` alone
+# cost 26.62 s (5,007,499 history_events across 3,356 sessions), and it is what put
+# `GET /api/v1/me/sources/tree` — bare `stash ls` — past the CLI's 30 s allowance at
+# a p50 of 30.1 s (7 runs: 26.5 to 43.1 s). The tree that call serves renders at most
+# `per_dir` (50) sessions, so it never needed the other 3,306 labels.
+# `sessions.last_event_at` is populated for every live row and indexed by
+# `idx_sessions_owner_last_event`, so the previewed sessions are read off the session
+# rows and only their events are touched: this exact SQL, capped at 50 sessions, ran
+# in 0.54 s warm against that scope, its count query in 0.4 ms.
+async def session_tree_preview(
+    owner_user_id: UUID, user_id: UUID, limit: int
+) -> tuple[list[dict], int]:
+    """The `limit` most recently active sessions with their label, plus how many
+    sessions are visible in total — the `stash ls` sessions folder without the
+    scope-wide event aggregate `list_scope_sessions` exists to serve.
+
+    The count is separate because the tree marks truncation with how many sessions
+    it hid, and a capped page cannot report its own remainder.
+    """
+    pool = get_pool()
+    readable = permission_service.readable_content_condition("session", "s", 2)
+    visible = (
+        "SELECT s.session_id, s.agent_name, s.last_event_at "
+        "FROM sessions s "
+        "WHERE s.owner_user_id = $1 AND s.deleted_at IS NULL "
+        f"AND {readable} "
+        "ORDER BY s.last_event_at DESC NULLS LAST, s.session_id ASC "
+        "LIMIT $3"
+    )
+    rows, total = await asyncio.gather(
+        pool.fetch(
+            f"WITH visible AS ({visible}) "
+            "SELECT v.session_id, v.agent_name, t.title_source "
+            "FROM visible v "
+            "LEFT JOIN LATERAL ( "
+            "  SELECT LEFT(h.content, 240) AS title_source "
+            "  FROM history_events h "
+            "  WHERE h.owner_user_id = $1 AND h.session_id = v.session_id "
+            "    AND NULLIF(BTRIM(h.content), '') IS NOT NULL "
+            f"  ORDER BY {_title_source_preference('h')}, h.created_at, h.id "
+            "  LIMIT 1 "
+            ") t ON TRUE "
+            "ORDER BY v.last_event_at DESC NULLS LAST, v.session_id ASC",
+            owner_user_id,
+            user_id,
+            limit,
+        ),
+        pool.fetchval(
+            "SELECT COUNT(*) FROM sessions s "
+            "WHERE s.owner_user_id = $1 AND s.deleted_at IS NULL "
+            f"AND {readable}",
+            owner_user_id,
+            user_id,
+        ),
+    )
+    return [dict(r) for r in rows], total
 
 
 async def get_scope_event(event_id: UUID, owner_user_id: UUID, user_id: UUID) -> dict | None:

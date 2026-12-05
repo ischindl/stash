@@ -79,8 +79,8 @@ async def test_sources_tree_includes_every_visible_source(monkeypatch):
     async def fake_pages(owner_user_id, user_id):
         return [{"id": "p1", "name": "Welcome"}]
 
-    async def fake_sessions(owner_user_id, user_id):
-        return [
+    async def fake_session_preview(owner_user_id, user_id, limit):
+        rows = [
             {
                 "session_id": "s1",
                 "agent_name": "claude",
@@ -88,6 +88,7 @@ async def test_sources_tree_includes_every_visible_source(monkeypatch):
             },
             {"session_id": "s2", "agent_name": "claude", "title_source": None},
         ]
+        return rows, len(rows)
 
     async def fake_connected(user_id):
         return [github]
@@ -105,7 +106,7 @@ async def test_sources_tree_includes_every_visible_source(monkeypatch):
         audits.append(kwargs)
 
     monkeypatch.setattr(files_tree_service, "list_scope_pages", fake_pages)
-    monkeypatch.setattr(memory_service, "list_scope_sessions", fake_sessions)
+    monkeypatch.setattr(memory_service, "session_tree_preview", fake_session_preview)
     monkeypatch.setattr(source_service, "list_connected_sources", fake_connected)
     monkeypatch.setattr(source_service, "list_documents", fake_documents)
     monkeypatch.setattr(source_service, "_audit_source_read", fake_audit)
@@ -151,6 +152,9 @@ async def test_sources_tree_nests_multiple_connections_under_one_provider(monkey
     async def fake_empty(owner_user_id, user_id):
         return []
 
+    async def fake_empty_preview(owner_user_id, user_id, limit):
+        return [], 0
+
     async def fake_connected(user_id):
         return repos
 
@@ -161,7 +165,7 @@ async def test_sources_tree_nests_multiple_connections_under_one_provider(monkey
         pass
 
     monkeypatch.setattr(files_tree_service, "list_scope_pages", fake_empty)
-    monkeypatch.setattr(memory_service, "list_scope_sessions", fake_empty)
+    monkeypatch.setattr(memory_service, "session_tree_preview", fake_empty_preview)
     monkeypatch.setattr(source_service, "list_connected_sources", fake_connected)
     monkeypatch.setattr(source_service, "list_documents", fake_documents)
     monkeypatch.setattr(source_service, "_audit_source_read", fake_audit)
@@ -203,6 +207,9 @@ def _mount(monkeypatch, connected: list[dict], documents) -> list[dict]:
     async def empty(owner_user_id, user_id):
         return []
 
+    async def empty_preview(owner_user_id, user_id, limit):
+        return [], 0
+
     async def fake_connected(user_id):
         return connected
 
@@ -211,7 +218,7 @@ def _mount(monkeypatch, connected: list[dict], documents) -> list[dict]:
 
     audits: list[dict] = []
     monkeypatch.setattr(files_tree_service, "list_scope_pages", empty)
-    monkeypatch.setattr(memory_service, "list_scope_sessions", empty)
+    monkeypatch.setattr(memory_service, "session_tree_preview", empty_preview)
     monkeypatch.setattr(source_service, "list_connected_sources", fake_connected)
     monkeypatch.setattr(source_service, "list_documents", documents)
     monkeypatch.setattr(source_service, "_audit_source_read", fake_audit)
@@ -447,3 +454,99 @@ def test_the_client_request_timeout_the_ladder_is_measured_against_has_not_moved
     what forces that decision into a diff instead of a silent edit.
     """
     assert REQUEST_TIMEOUT_SECONDS == 30
+
+
+#
+# The sessions folder of that same tree is capped at `per_dir` nodes, and it used to
+# be built from a scope-wide event aggregate. Measured 2026-11-30 on the host that
+# runs this route: `memory_service.list_scope_sessions` alone cost 26.62 s over
+# 5,007,499 history_events / 3,356 sessions, and that is what put bare `stash ls`
+# past the CLI's 30 s at a p50 of 30.1 s — the connected sources were not involved,
+# and the replacement reads 0.54 s warm. The two properties below are the bound: the
+# tree asks for a capped page, and the cap is in the SQL, not in a Python slice of
+# everything.
+
+
+async def test_the_sessions_folder_reads_a_capped_page_never_the_whole_scope(monkeypatch):
+    """Whatever the scope holds, the sessions folder reads `per_dir` rows — and the
+    `+N more` it prints stays the true remainder, so capping cannot shrink the claim."""
+    from backend.services import files_tree_service, memory_service
+
+    async def no_pages(owner_user_id, user_id):
+        return []
+
+    async def no_connections(user_id):
+        return []
+
+    async def no_audit(**kwargs):
+        pass
+
+    async def aggregate_is_not_this_routes_path(owner_user_id, user_id):
+        raise AssertionError("the tree aggregated every event of every session again")
+
+    asked: list[int] = []
+
+    async def capped_preview(owner_user_id, user_id, limit):
+        asked.append(limit)
+        return (
+            [
+                {"session_id": f"s{i}", "agent_name": "claude", "title_source": f"turn {i}"}
+                for i in range(limit)
+            ],
+            3356,
+        )
+
+    monkeypatch.setattr(files_tree_service, "list_scope_pages", no_pages)
+    monkeypatch.setattr(memory_service, "session_tree_preview", capped_preview)
+    monkeypatch.setattr(memory_service, "list_scope_sessions", aggregate_is_not_this_routes_path)
+    monkeypatch.setattr(source_service, "list_connected_sources", no_connections)
+    monkeypatch.setattr(source_service, "_audit_source_read", no_audit)
+
+    sources = await source_service.sources_tree(uuid4(), uuid4(), depth=2)
+
+    assert asked == [50], f"the tree read {asked} sessions, not the 50 it renders"
+    tree = next(s for s in sources if s["type"] == "native_sessions")["tree"]
+    assert sum(1 for n in tree if n["kind"] == "session") == 50
+    assert tree[-1] == {"name": "", "kind": "truncated", "hidden": 3306}, tree[-1]
+
+
+class _RecordingPool:
+    """Every query one service issues, so a bound can be read off the SQL."""
+
+    def __init__(self, rows: list[dict], total: int):
+        self._rows = rows
+        self._total = total
+        self.queries: list[tuple[str, tuple]] = []
+
+    async def fetch(self, sql: str, *args) -> list[dict]:
+        self.queries.append((sql, args))
+        return self._rows
+
+    async def fetchval(self, sql: str, *args) -> int:
+        self.queries.append((sql, args))
+        return self._total
+
+
+async def test_the_preview_bounds_itself_in_sql_not_in_python(monkeypatch):
+    """Two queries, one of them capped.
+
+    A page fetched whole and trimmed in Python costs the scope what it costs, which
+    is the 26.62 s measured above; and the hidden count is its own query, because a
+    capped page cannot report its own remainder."""
+    from backend.services import memory_service
+
+    pool = _RecordingPool(
+        [{"session_id": "s1", "agent_name": "claude", "title_source": "deploy the fix"}],
+        total=3356,
+    )
+    monkeypatch.setattr(memory_service, "get_pool", lambda: pool)
+
+    rows, total = await memory_service.session_tree_preview(uuid4(), uuid4(), 50)
+
+    assert [r["session_id"] for r in rows] == ["s1"]
+    assert total == 3356
+    assert len(pool.queries) == 2, [sql[:40] for sql, _ in pool.queries]
+    page = next((sql, args) for sql, args in pool.queries if "LIMIT" in sql)
+    count = next((sql, args) for sql, args in pool.queries if "LIMIT" not in sql)
+    assert page[1][2] == 50, "the cap never reached the database"
+    assert count[0].startswith("SELECT COUNT(*)"), count[0][:40]
