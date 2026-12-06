@@ -40,6 +40,6 @@ coverage/
 celerybeat-schedule*
 
 # Local env backup written when rotating keys
-.env.bak
+.env.bak*
 .rm-artifacts/
 .scratch/
