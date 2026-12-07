@@ -1080,20 +1080,26 @@ def require_credential_destination(doc: dict, models_json: str) -> None:
     the origin stored in that same doc. A file naming another origin is refused, not
     rewritten and not run keyless, because silently changing where the key goes is the
     failure this guard exists to end. A keyless endpoint has no Stash secret here to protect
-    and is left exactly as shipped; a provider entry naming no baseUrl claims no
-    destination, which is the shape Settings already accepts. The providers mapping is
-    indexed, not defended: parse-don't-validate is this file's own rule (see
-    `save_local_models_json`), so a stored file shaped wrong is a crash with a traceback,
-    never a silent pass.
+    and is left exactly as shipped. A provider entry naming no baseUrl claims no
+    destination, and an unknown destination is a refusal here exactly as an unparseable
+    address already is: Settings will store such bytes, because the check that guards the
+    store only asks that they parse, but no key rides toward a destination nobody named.
+    The providers mapping is indexed, not defended: parse-don't-validate is this file's own
+    rule (see `save_local_models_json`), so a stored file shaped wrong is a crash with a
+    traceback, never a silent pass.
     """
     if not doc.get("api_key"):
         return
     stored_origin = endpoint_origin(doc["base_url"])
     providers = json.loads(models_json)["providers"]
-    for provider in providers.values():
+    for provider_id, provider in providers.items():
         declared = provider.get("baseUrl")
         if declared is None:
-            continue
+            raise ProviderNotConfigured(
+                f"the stored models.json provider {provider_id!r} declares no baseUrl, so it "
+                f"names no destination; the configured endpoint is {doc['base_url']}, so point "
+                "that provider at that address or delete the entry"
+            )
         if endpoint_origin(declared) != stored_origin:
             raise ProviderNotConfigured(
                 f"the stored models.json sends this endpoint's key to {declared}, which is "

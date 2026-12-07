@@ -439,9 +439,12 @@ async def test_the_stored_key_refuses_a_models_json_that_names_another_box(monke
     assert "box-one" in str(refused.value), "the refusal names both addresses"
 
 
-def _one_provider_file(base_url: str) -> str:
-    """A stored models.json holding exactly one provider that dials `base_url`."""
-    return json.dumps({"providers": {"local": {"baseUrl": base_url, "apiKey": "$STASH_LOCAL_KEY"}}})
+def _one_provider_file(base_url: str | None) -> str:
+    """A stored models.json holding exactly one provider; `None` declares no destination."""
+    provider = {"apiKey": "$STASH_LOCAL_KEY"}
+    if base_url is not None:
+        provider["baseUrl"] = base_url
+    return json.dumps({"providers": {"local": provider}})
 
 
 # Each row is (the address the credential row stores, the address the provider file
@@ -457,6 +460,7 @@ _ORIGIN_ROWS = [
     ("http://box:11434/v1", "https://box:11434/v1", False),
     ("http://box:11434/v1", "http://other:11434/v1", False),
     ("http://box:11434/v1", "not a url", False),
+    ("http://box:11434/v1", None, False),
 ]
 _ORIGIN_IDS = [
     "identical-allowed",
@@ -467,6 +471,7 @@ _ORIGIN_IDS = [
     "SCHEME_IS_IDENTITY-refused",
     "ANOTHER_HOST-refused",
     "UNPARSEABLE_IS_UNKNOWN_IS_A_DENY-refused",
+    "A_MISSING_DECLARATION_IS_UNKNOWN_IS_A_DENY-refused",
 ]
 
 
@@ -491,6 +496,29 @@ def test_the_origin_rule_is_case_insensitive_and_port_exact(stored, declared, al
     else:
         with pytest.raises(agent_auth.ProviderNotConfigured):
             agent_auth.require_credential_destination(doc, _one_provider_file(declared))
+
+
+def test_a_missing_declaration_refuses_naming_the_provider_and_the_endpoint():
+    """The refusal is the user's only instruction, so it carries both halves of the fix.
+
+    The parametrized row proves the deny; this one proves the sentence, because a refusal
+    that does not say which provider entry is at fault or which address it should have
+    named cannot be acted on - and a message is exactly the part a later edit can quietly
+    thin out while every type-only assertion stays green.
+    """
+    doc = {
+        "base_url": "http://box:11434/v1",
+        "model": "m",
+        "context_window": WINDOW,
+        "api_key": "sk-box",
+        "thinking": "off",
+    }
+
+    with pytest.raises(agent_auth.ProviderNotConfigured) as refused:
+        agent_auth.require_credential_destination(doc, _one_provider_file(None))
+
+    assert "'local'" in str(refused.value), "the refusal names the provider entry at fault"
+    assert "http://box:11434/v1" in str(refused.value), "the refusal names the stored endpoint"
 
 
 def test_an_unparseable_credential_address_refuses_the_export():
