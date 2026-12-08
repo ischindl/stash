@@ -350,6 +350,7 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Fixed
 
+- A first `docker compose up` of the shipped images no longer sits forever at the customer-search index migration. The backend boots with `--workers 2`, and every worker ran `init_db()`; the second worker parked inside a blocking `pg_advisory_lock` statement while the first was building an index with `CREATE INDEX CONCURRENTLY`, which waits for exactly that kind of open transaction — a deadlock with no timeout on either side, hit by every fresh install from `docker-compose.prod.yml`. The migration lock is now taken with `pg_try_advisory_lock` polled on an interval, so a waiting session holds no transaction between polls, and a wait beyond a measured bound raises a `TimeoutError` naming the diagnostic query. The boot topology is unchanged: two workers, `init_db` as migrator, no new container.
 - `stash ls` that the server could not answer in time now ends with an error naming itself.
   Measured on the founder's machine: `GET /api/v1/me/sources/tree` answered in 26.5 s / 26.7 s
   / 28.2 s / 30.1 s / 31.5 s / 32.3 s / 43.1 s — a p50 of 30.1 s — against the 30 s the CLI is

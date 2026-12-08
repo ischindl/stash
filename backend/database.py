@@ -1,7 +1,10 @@
 """Database pool management and schema initialisation via Alembic."""
 
+import asyncio
+import functools
 import json
 import os
+import time
 
 import asyncpg
 from pgvector.asyncpg import register_vector
@@ -9,6 +12,40 @@ from pgvector.asyncpg import register_vector
 from .config import settings
 
 pool: asyncpg.Pool | None = None
+
+MIGRATION_LOCK_KEY = 715551  # arbitrary app-wide key
+MIGRATION_LOCK_POLL_SECONDS = 1.0
+# Measured 2026-12-07 on ref cfdf8dff3: the full 0001-0279 chain on an empty
+# database took 3 s (CHAIN_WALL), so the limit is 4x that rounded UP to the
+# next whole 60 s. It is a wedge detector, not a throughput budget: a healthy
+# chain must fit inside it with room.
+MIGRATION_LOCK_WAIT_LIMIT_SECONDS = 60
+
+
+async def _acquire_migration_lock(conn: asyncpg.Connection) -> None:
+    """Take the cross-process migration lock without ever waiting inside a statement.
+
+    `pg_advisory_lock` blocks, and a blocked statement is an in-flight statement, and an
+    in-flight statement holds this session's transaction id open. Revision
+    `customer_wiki_search_index` builds its index with `CREATE INDEX CONCURRENTLY`, which
+    will not finish while any transaction older than its snapshot stays open. A second
+    boot that waits here while the first is mid-that-revision therefore deadlocks the
+    whole boot: the migrator waits for this session's transaction, this session waits for
+    the migrator's lock, and with no lock_timeout set neither side ever gives up.
+    `pg_try_advisory_lock` answers immediately, so between polls this session holds no
+    transaction and the index build can finish.
+    """
+    deadline = time.monotonic() + MIGRATION_LOCK_WAIT_LIMIT_SECONDS
+    while not await conn.fetchval("SELECT pg_try_advisory_lock($1)", MIGRATION_LOCK_KEY):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"the migration lock (key {MIGRATION_LOCK_KEY}) has been held by another "
+                f"process for {MIGRATION_LOCK_WAIT_LIMIT_SECONDS}s without alembic reaching "
+                "head. Read the holders and waiters with: SELECT pid, state, wait_event_type, "
+                "wait_event, pg_blocking_pids(pid) AS blocked_by, left(query, 120) AS query "
+                "FROM pg_stat_activity WHERE datname = current_database() ORDER BY pid"
+            )
+        await asyncio.sleep(MIGRATION_LOCK_POLL_SECONDS)
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -31,9 +68,6 @@ async def init_db() -> None:
     # Run all pending Alembic migrations.
     # We use a thread-pool executor so that Alembic's sync SQLAlchemy code
     # doesn't block the event loop.
-    import asyncio
-    import functools
-
     def _run_alembic():
         # alembic.ini lives next to pyproject.toml at the repo root
         from alembic import command as alembic_cmd
@@ -55,11 +89,15 @@ async def init_db() -> None:
     # Serialize migrations across processes: with --workers 2 (and two Render
     # instances) several backends boot concurrently, and alembic has no lock of
     # its own — concurrent `upgrade head` runs race on alembic_version. The
-    # session-level advisory lock is held until the connection closes.
+    # session-level advisory lock is held until the connection closes, which is
+    # why the connection is dedicated. Acquisition is non-blocking
+    # (`pg_try_advisory_lock`, polled): a session waiting inside a statement is
+    # an open transaction, and revision `customer_wiki_search_index` builds its
+    # index `CONCURRENTLY`, which waits for exactly those transactions to close.
     loop = asyncio.get_running_loop()
     lock_conn = await asyncpg.connect(settings.DATABASE_URL)
     try:
-        await lock_conn.execute("SELECT pg_advisory_lock(715551)")  # arbitrary app-wide key
+        await _acquire_migration_lock(lock_conn)
         await loop.run_in_executor(None, functools.partial(_run_alembic))
     finally:
         await lock_conn.close()

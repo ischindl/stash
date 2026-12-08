@@ -407,6 +407,10 @@ if semantic search is to stop seq-scanning `history_events`.
   to the same head names exactly one surviving miss — `idx_history_events_embedding` — plus
   eleven CHECKs whose `pg_get_constraintdef` differs in cast spelling only, value sets equal.
   Do not read `0275` as a fact: take the head from `check_heads.py` in the tree you run.
+  And note what that proof could not see: a converged copy one revision below head never
+  reaches the class STAS-553 found — an EMPTY database with two workers is the case that
+  discriminates, because only there does a boot run the `customer_wiki_search_index`
+  revision whose `CREATE INDEX CONCURRENTLY` build is sensitive to a waiting session.
 - **Four effects are irreversible, and the operator owns all four.** `0223`'s `DELETE FROM
   user_integrations WHERE provider = 'x'` at `0223:27` and its disabling of the `x_saves` and
   `instagram_saves` sources at `0223:19-24`, whose `downgrade()` is a deliberate `pass` at
@@ -519,6 +523,21 @@ or a new `backend/migrate.py`:
   `turn_timeout_seconds` absent — the standing copy's exact silhouette). Below the commit
   point the second-writer fingerprint stands: a `0235` column under a `0225` stamp cannot
   come from this chain, and the intake itself names two agents restoring one database.
+
+**Correction, 2026-12-07 (STAS-553):** the claim above that `pg_advisory_lock(715551)`
+serializes the boot and the losing worker "migrates nothing" is true only for a database
+above `customer_wiki_search_index` — where STAS-443's copy stood. Against an EMPTY
+database the losing worker's in-flight lock statement is itself a transaction older than
+the snapshot of the `CREATE INDEX CONCURRENTLY` build that revision runs, so the build
+waits for the waiter, the waiter waits for the holder, and the boot stops there forever.
+Measured on the fresh image trio: `pg_stat_activity` showed an idle session holding the
+advisory lock, a session blocked behind it on `SELECT pg_advisory_lock(715551)`, and a
+`CREATE INDEX CONCURRENTLY` blocked behind that. The replacement ships in
+`backend/database.py` as `_acquire_migration_lock()`: the lock is taken with
+`pg_try_advisory_lock` polled on an interval, so the waiting session holds no transaction
+between polls; a wait that outlasts `MIGRATION_LOCK_WAIT_LIMIT_SECONDS` raises
+`TimeoutError` naming the diagnostic query instead of hanging forever. The shipped boot
+topology is unchanged — `--workers 2`, `init_db` as migrator, no new container.
 
 ### The copy harness on this machine, in facts a future card cannot re-derive (STAS-443, 2026-11-15)
 
