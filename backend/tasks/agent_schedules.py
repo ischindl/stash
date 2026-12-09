@@ -2268,14 +2268,35 @@ async def _run_scheduled_locked(agent, stamp, workspace, metered: bool = True):
     # watermark and log the drain's progress as a discarded run.
     drain = curation_service.drain_of(agent)
     # The beat's tick is a scheduled personal dispatch too, so the same door decides here what
-    # it decided in `_run_curator_locked` — one question, two call sites. It hands the lane
-    # over rather than running: this body has no planned-drain branch, and `advance_drain`
-    # refuses an un-parted pass on a planned row outright, so a tick that seeded and then spent
-    # its own turn would be a guaranteed failure on the row it just seeded. `metered=False`
-    # because the beat already charged this tick in `_consume_due_tick` — the one `mark_run`
-    # this path may make per tick is the one that dispatched it — and `platform_initiated=True`
-    # because the beat is the trigger.
-    if agent["is_curator"] and workspace is None and drain is None:
+    # it decided in `_run_curator_locked` — one question, two call sites: does this lane need
+    # the coordinator rather than a turn of mine? Both halves hand over. A tick that would
+    # seed a drain seeds it and hands over. A tick that meets an ALREADY-planned row hands
+    # over too: this body has no write phase worth spending on a planned row — `advance_drain`
+    # refuses an un-parted pass on one outright — so the coordinator branch inside
+    # `_run_curator_locked` owns it (fold what is ready, cut and dispatch free parts, resolve
+    # the row), and the serial path below only ever sees legacy unplanned pairs. The fence
+    # stays the loud backstop for any future un-parted writer; this door just keeps a
+    # scheduled tick from walking into it. `metered=False` because the beat already charged
+    # this tick in `_consume_due_tick` — the one `mark_run` this path may make per tick is the
+    # one that dispatched it — and `platform_initiated=True` because the beat is the trigger.
+    if (
+        agent["is_curator"]
+        and workspace is None
+        and (drain is None or curation_service.drain_is_planned(agent))
+    ):
+        if drain is not None:
+            # Already planned: hand the row straight to the coordinator branch. The seeding
+            # guard there is a no-op on a planned row (`_plan_backlog_drain` would only
+            # re-seed it), so the hand-off lands on the coordinator with no interference.
+            await _run_curator_locked(
+                agent,
+                workspace,
+                full_history=False,
+                metered=False,
+                catchup=False,
+                platform_initiated=True,
+            )
+            return
         seeded = await _plan_backlog_drain(agent, now=now)
         if seeded is not None:
             await _run_curator_locked(

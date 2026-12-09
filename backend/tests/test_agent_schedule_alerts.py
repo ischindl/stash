@@ -1590,10 +1590,10 @@ async def test_the_beat_tick_that_seeds_a_drain_charges_itself_once_and_runs_no_
     rather than reasoned about: one `mark_run` for the tick, `metered=False` into the seed.
 
     The other half is that the tick spends NO turn of its own. `_run_scheduled_locked` has no
-    planned-drain branch, and `advance_drain` refuses an un-parted pass on a planned row, so a
-    tick that seeded and then ran would fail on the row it just seeded. The lane is handed to
-    the coordinator instead, which is what `run_curator_part` arriving and
-    `sprite_agent_service.run_scheduled` never being called together prove.
+    write phase worth spending on a planned row — `advance_drain` refuses an un-parted pass on
+    one — so the door hands the lane to the coordinator instead, which is what
+    `run_curator_part` arriving and `sprite_agent_service.run_scheduled` never being called
+    together prove.
 
     `sprite_exec` is requested for its fake Redis: the run fence this path takes is a
     Redis key, not a harness turn.
@@ -1676,6 +1676,150 @@ async def test_the_beat_tick_that_seeds_a_drain_charges_itself_once_and_runs_no_
     assert row["last_run_outcome"] == "ran", (
         "the seeded tick did not resolve its own row: a `started` outcome left behind is the "
         "orphan this file's whole existence is about"
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_beat_tick_on_an_already_planned_lane_hands_off_without_a_turn(
+    client, pool, monkeypatch, caplog, sprite_exec
+):
+    """A scheduled tick that MEETS a planned row hands it to the coordinator — no turn, no fence.
+
+    The sibling test above covers the tick that seeds a drain. This one covers the other half
+    of the door: the row ALREADY carries a plan when the beat's tick arrives (the founder
+    lanes' steady state between part runs). Before this hand-off existed the tick fell through
+    to the serial path, spent a full write phase, and died at the `advance_drain` fence — a
+    guaranteed failure that burned a heavy-worker slot on every */15 fire while the open
+    parts' queue starved behind it.
+
+    The proof this card's acceptance names, measured here: `run_curator_part.apply_async`
+    fires (the coordinator dispatched the free open parts), `run_scheduled` is forbidden (no
+    write phase ran), the `advance_drain` spy recorded zero calls (the fence was never
+    contacted), the row resolved `ran` with no second charge, every slot still open and
+    uncommitted, and no `carries a planned drain` record in the log — the fence-kill line is
+    the symptom this hand-off removes, and its absence is the log proof. The dispatch proof is
+    the `parts` list and the row-state snapshot, not a coordinator log line: in this scenario
+    all three tail branches of `_coordinate_drain_parts` are false, so the dispatch path logs
+    nothing and no log line may be asserted.
+    """
+    import logging
+
+    from backend.services import agent_auth, curation_service, sprite_agent_service
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    user_id = await _register(client)
+    agent = await agent_service.get_or_create_curator(user_id)
+    agent_id = uuid.UUID(str(agent["id"]))
+
+    # A two-part plan cut from a frontier two days back — the shape the founder lanes sat in.
+    # The pure cutter builds the cursor exactly as the fan-out fixtures do; the three-line
+    # write below seeds it (private helpers are not imported across test modules).
+    frontier = datetime.now(UTC) - timedelta(days=2)
+    target = frontier + timedelta(hours=48)
+    cursor: dict = {}
+    for _ in range(2):
+        cursor = curation_service.cut_drain_part(
+            cursor, frontier, part_hours=24, target=target, max_open=4
+        )
+        assert cursor is not None, "the cutter refused a window the gate should admit"
+
+    # Due on the next tick, watermark three days back — the same geometry the seeding test
+    # uses. The unread event sits AFTER the drain's frontier (F+1h, inside the first part
+    # window): while a drain pair exists the readout position IS the drain's instant
+    # (`readout_position_of` answers `Position(drain[0])`), so the backlog the drain owns —
+    # material after F — is what `_pending_input` must see for the beat to dispatch this tick.
+    watermark = datetime.now(UTC) - timedelta(days=3)
+    await pool.execute(
+        "UPDATE agents SET schedule_cron = '* * * * *', last_run_at = $2, curated_through = $3, "
+        "curated_through_event_id = NULL WHERE id = $1",
+        agent_id,
+        datetime.now(UTC) - timedelta(minutes=5),
+        watermark,
+    )
+    await memory_service.push_event(
+        user_id,
+        "test",
+        "user_message",
+        "backlog the planned drain owns",
+        user_id,
+        f"sess-{uuid.uuid4()}",
+        created_at=frontier + timedelta(hours=1),
+    )
+    await pool.execute(
+        "UPDATE agents SET drain_through = $2::timestamptz, drain_cursor = $3::jsonb WHERE id = $1",
+        agent_id,
+        curation_service.drain_derived_through(cursor),
+        cursor,
+    )
+
+    async def resolved_credential(user_id, prefer_provider=None, model_id=None, credential_id=None):
+        return _runnable_cloud_auth()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a write phase ran on a planned lane")
+
+    dispatched: list[tuple] = []
+    parts: list = []
+    drain_calls: list = []
+    real_advance_drain = agent_service.advance_drain
+
+    async def spy_advance_drain(*args, **kwargs):
+        drain_calls.append((args, kwargs))
+        return await real_advance_drain(*args, **kwargs)
+
+    monkeypatch.setattr(agent_auth, "resolve", resolved_credential)
+    monkeypatch.setattr(sprite_agent_service, "run_scheduled", forbidden)
+    monkeypatch.setattr(
+        agent_schedules.run_scheduled_agent,
+        "delay",
+        lambda *a, **k: dispatched.append(a),
+    )
+    monkeypatch.setattr(
+        agent_schedules.run_curator_part, "apply_async", lambda *a, **k: parts.append((a, k))
+    )
+    monkeypatch.setattr(agent_service, "advance_drain", spy_advance_drain)
+
+    assert await agent_schedules._run_due() == 1, "the beat did not dispatch this curator's tick"
+
+    # Pre-body snapshot: the beat charged the tick in `_consume_due_tick`, so the count the
+    # body inherits is the count it must leave behind.
+    charged = await pool.fetchval("SELECT month_run_count FROM agents WHERE id = $1", agent_id)
+
+    # The dispatched body, run as the worker runs it. `metered=True` is the answer
+    # `_consume_due_tick` resolved and handed along with this tick.
+    await agent_schedules._run_scheduled_agent(agent_id, "stas555-planned-tick", metered=True)
+
+    assert parts, "the coordinator handed no free open part to the fan-out"
+    assert drain_calls == [], (
+        "the hand-off contacted advance_drain: on a planned row that call is the fence's "
+        "guaranteed RuntimeError — the hand-off exists precisely to never make it"
+    )
+    row = await pool.fetchrow(
+        "SELECT month_run_count, last_run_outcome, drain_through, drain_cursor"
+        " FROM agents WHERE id = $1",
+        agent_id,
+    )
+    assert row["month_run_count"] == charged, (
+        "the tick charged the monthly allowance a second time: the beat already charged it "
+        "in `_consume_due_tick`, so the hand-off owes `metered=False`"
+    )
+    assert row["last_run_outcome"] == "ran", (
+        "the handed-off tick did not resolve its own row: a `started` outcome left behind is "
+        "the orphan this file's whole existence is about"
+    )
+    assert row["drain_through"] == frontier, (
+        "the hand-off moved the drain column: an un-parted pass commits nothing"
+    )
+    slots = (row["drain_cursor"] or {}).get("parts") or {}
+    assert slots, "the row lost its plan"
+    for part_id, slot in slots.items():
+        assert slot["state"] == "open", (part_id, slot)
+        assert slot["through"] is None, (part_id, slot)
+    fence_kills = [
+        r.getMessage() for r in caplog.records if "carries a planned drain" in r.getMessage()
+    ]
+    assert fence_kills == [], (
+        "the fence-kill line fired on a scheduled tick: the hand-off failed to divert it"
     )
 
 
