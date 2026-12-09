@@ -112,8 +112,10 @@ services:
 
   # Long-running tasks (renders, extractions, crawls, agent runs) get their
   # own pool so beat sweeps and cheap tasks on "default" never queue behind
-  # a 30-min task. Concurrency 2 keeps 2 children x 800MB (see
-  # worker_max_memory_per_child) plus the parent inside a 2GB box.
+  # a 30-min task. Concurrency 6 (operator order 2026-12-09, after STAS-555
+  # unblocked the curator drains and 2 slots proved slower than part staging):
+  # 6 children x 800MB (see worker_max_memory_per_child) = ~4.8GB ceiling plus
+  # the parent; the container carries no memory limit and the host has 125GB.
   heavy-worker:
     image: ghcr.io/fergana-labs/stash-backend:0.1.495
     restart: always
@@ -131,7 +133,7 @@ services:
       LOCAL_STASH_API_URL: http://backend:3456
     volumes:
       - backend_secrets:/app/.secrets
-    command: ["celery", "-A", "backend.celery_app", "worker", "--loglevel=info", "--concurrency=2", "-Q", "heavy"]
+    command: ["celery", "-A", "backend.celery_app", "worker", "--loglevel=info", "--concurrency=6", "-Q", "heavy"]
 
   sync-worker:
     image: ghcr.io/fergana-labs/stash-backend:0.1.495
