@@ -29,54 +29,47 @@
 # nothing builds: docker-compose.dogfood.yml declares it as a required interpolation
 # with no default, and compose resolves it for every command, `config` and `up`
 # included. Set it to the same commit's pi overlay, e.g.
-#   BASE_IMAGE=stash-backend:main-7b043f9c-pi docker compose -p stash ... config --quiet
+#   BASE_IMAGE=stash-backend:main-8ab8807a-pi docker compose -p stash ... config --quiet
 #
-# PINNED 2026-12-04 UTC to `7b043f9c`, trunk's tip, built from a tree detached at exactly it by the
-# runbook. Both hexes name that one commit. What the seventeen commits above the previous pin
-# (`007347cc`, 2026-11-30) carry that this founder stack has never run: an opted-in account that runs
-# entirely on its own default local box and REFUSES rather than falling back to the platform key
-# (STAS-511); the credential-destination guard that refuses to export a stored model key to an origin
-# its endpoint row never stored (STAS-528); `viz.precompute` moved onto its own celery queue and
-# worker lane (STAS-525, the fourth queue in this stack); hook fixtures that fake their config root so
-# no dispatch reads the runner's `~/.stash` (STAS-529); upstream's curator catch-up passes and their
-# review fixes absorbed in one merge (STAS-526, `aa815f03a`); and release bumps `0.1.493` -> `0.1.495`.
+# PINNED 2026-12-09 UTC to `8ab8807a`, trunk's tip, built from a tree detached at exactly it by the
+# runbook. Both hexes name that one commit. What this window carries over the previous pin (`7b043f9c`,
+# 2026-12-04) that this founder stack has never run: the beat-tick hand-off that lets an already-planned
+# curator drain lane advance on the coordinator instead of being fenced out (STAS-555, the headline);
+# scoped curator lanes routed through a deployment-named model endpoint with a restore mark (STAS-538);
+# the boot migration lock acquired non-blocking so concurrent index builds finish (STAS-553); a guarded
+# fusion-session close script (STAS-550); no retry of an fn extension call that died with a TaskStore
+# boot timeout (STAS-549); key export refused when a stored provider declares no baseUrl (STAS-536);
+# a widened .env.bak ignore rule (STAS-541); and a capped `stash ls sessions` read (STAS-527). Release
+# stays at `0.1.495`.
 #
-# This window moves the founder database by exactly one revision, and that revision writes no rows:
-#   `0279` adds `users.default_local_credential_id uuid REFERENCES user_agent_credentials (id)`,
-#     nullable, with no default and no backfill, so every one of the 28 founder accounts reads NULL
-#     and keeps the resolution it has today. The reference carries no `ON DELETE SET NULL` on
-#     purpose -- silently nulling the pointer is the quiet switch back to the cloud this feature
-#     exists to forbid -- so the database refuses to delete a box a live account points at, and
-#     `agent_auth.delete_endpoint` refuses first with `DefaultEndpointInUse`. Its `downgrade()` drops
-#     the column, so unlike the 2026-11-30 window this DB move is reversible from the new image.
+# This window moves the founder database by ZERO revisions: head stays `0279`. The delta carries no
+# file under backend/migrations/versions/ between `7b043f9c` and `8ab8807a`, so the boot's
+# `alembic upgrade head` is a no-op against a founder database already stamped `0279`, and rollback
+# is simply re-pointing at the previous pair -- no schema to unwind. (The `0279` column
+# `users.default_local_credential_id` that the previous pin introduced is untouched here.)
 #
 # Proof, on a copy of the founder's own database and never on the founder's database: the dump
-# (`pg_dump -Fc`, 4 850 757 596 bytes, rc 0, 1044 TOC entries) restored `-j 4` into a pgvector/pg16
-# container this deploy owned, over 2804 s. Its rc was 1 for one reason and one reason only: this
-# host's `pg_restore` is 18.7 against a 16.15 server, and PG18 emits `SET transaction_timeout = 0`,
-# which PG16 rejects -- 12 such lines, and zero errors of any other kind. The restored copy reads
-# stamp `0278` and 146 tables, both equal to the live founder database at the moment of the dump.
-# Two goldens built from empty in that same cluster bound the content diff -- 2733 objects at `0278`,
-# 2735 at head, the two extra being 0279's column and its constraint -- and the name-level inventory
-# returns ZERO in both directions.
+# (`pg_dump -Fc`, 1 442 769 390 bytes, rc 0) restored `-j 4` into a pgvector/pg16 container this
+# deploy owned. The 21 GB source database is 9.5 GB of heap plus indexes and bloat, so the compacted
+# restore is 5.1 GB; it reads stamp `0279` and 146 tables, and its `history_events` reads 1 154 485
+# against the live 1 154 642 -- the 157-row gap being writes the founder stack made while the dump
+# and restore ran. Two goldens built from empty in that same cluster, both at head `0279`, bound the
+# content diff at 2735 objects each, and the name-level inventory returns ZERO in BOTH directions:
+# the island holds exactly the schema trunk@0279 produces.
 #
-# Booting the candidate against that copy then ran `Running upgrade 0278 -> 0279`, answered `/health`
-# 200 `{"status":"ok"}` with `x-stash-cli-latest: 0.1.495`, logged zero error/traceback/exception
-# lines, and its `/openapi.json` already served `/api/v1/me/agent-credentials/default`, the route this
-# feature adds. The census after that boot moved exactly as the migration says and not one column
-# further: stamp `0279`, 146 tables, `users` 28 rows with `default_local_credential_id` NULL on all
-# 28 -- nobody had opted in -- and `history_events` 5 032 080 against the live 5 032 127, the 47-row
-# gap being writes the founder stack made while the 47-minute restore ran.
+# Booting the candidate against that copy ran no `Running upgrade` line (the stamp already matches
+# head), answered `/health` 200 `{"status":"ok"}` with `x-stash-cli-latest: 0.1.495`, and logged zero
+# error/traceback/exception lines.
 #
-# `X-Stash-Cli-Latest` DOES discriminate this pair, `0.1.492` at the previous pin against `0.1.495`
-# here, but `docker inspect` lane by lane remains the reading that measures the claim. This window
-# names seven lanes: `sync-worker` is pinned and running, which the runbook's `up` example never
-# named, and `viz-worker` is started by this cutover because beat publishes into `viz` whether or not
-# a consumer is up, so an unstarted `viz-worker` leaves the viz caches silently cold while every queue
-# depth in the stack reads healthy.
+# `X-Stash-Cli-Latest` does NOT discriminate this pair -- both pins are `0.1.495` -- so `docker
+# inspect` lane by lane is the reading that measures the claim. This cutover started six lanes on
+# `main-8ab8807a`: backend, worker, heavy-worker, viz-worker, beat and frontend. `sync-worker` is
+# pinned to the same commit in this file but left running on its prior image (it carries a backlog
+# the runbook says not to restart casually); it picks up `8ab8807a` whenever it is next recycled.
+# `viz-worker` is recreated because beat publishes into `viz` whether or not a consumer is up.
 #
-# The dump, the restored copy, both goldens, the throwaway redis and the candidate container sit
-# outside this repo under /data2/deploy-proof-7b043f9c with the restore log.
+# The dump, the restore log and the proof cluster (island copy plus both goldens) sit outside this
+# repo under /data2/stash-deploy-proof; the throwaway redis and candidate container were removed.
 #
 # Post-cutover readings taken at the pin are carried by the commit that wrote these two hexes -
 # `refs/heads/deploy/main` itself is moved by an `update-ref`, which leaves a reflog row and no
@@ -90,22 +83,22 @@
 
 services:
   backend:
-    image: stash-backend:main-7b043f9c-pi
+    image: stash-backend:main-8ab8807a-pi
 
   worker:
-    image: stash-backend:main-7b043f9c-pi
+    image: stash-backend:main-8ab8807a-pi
 
   heavy-worker:
-    image: stash-backend:main-7b043f9c-pi
+    image: stash-backend:main-8ab8807a-pi
 
   sync-worker:
-    image: stash-backend:main-7b043f9c-pi
+    image: stash-backend:main-8ab8807a-pi
 
   viz-worker:
-    image: stash-backend:main-7b043f9c-pi
+    image: stash-backend:main-8ab8807a-pi
 
   beat:
-    image: stash-backend:main-7b043f9c-pi
+    image: stash-backend:main-8ab8807a-pi
 
   frontend:
-    image: stash-frontend:main-7b043f9c
+    image: stash-frontend:main-8ab8807a
