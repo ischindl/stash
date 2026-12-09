@@ -582,6 +582,20 @@ async def set_default_local_credential(user_id: UUID, credential_id: UUID | None
     return credential_id
 
 
+async def require_answered_box(base_url: str, api_key: str | None) -> None:
+    """One knock on a named address, refused in that box's own transport words.
+
+    Every lane that dials an address the code was handed rather than a credential row
+    arrives here: an account's default box and the endpoint this deployment names both
+    knock at this door, so their sentences cannot drift apart.
+    """
+    probe = await probe_local_endpoint(base_url, api_key)
+    if not probe["ok"]:
+        raise ProviderNotConfigured(
+            f"Local model endpoint {base_url} is not answering: {probe['error_detail']}"
+        )
+
+
 async def require_answered_endpoint(doc: dict) -> dict:
     """Knock once on a box this account named, and refuse in its own transport words.
 
@@ -590,11 +604,7 @@ async def require_answered_endpoint(doc: dict) -> dict:
     either, and gets a refusal rather than a run on the backend's key (operator ruling
     R1). Nothing here tries a second provider, and no cloud request is made.
     """
-    probe = await probe_local_endpoint(doc["base_url"], doc["api_key"])
-    if not probe["ok"]:
-        raise ProviderNotConfigured(
-            f"Local model endpoint {doc['base_url']} is not answering: {probe['error_detail']}"
-        )
+    await require_answered_box(doc["base_url"], doc["api_key"])
     return doc
 
 
@@ -630,11 +640,103 @@ async def account_route(
         doc = await local_credential(user_id)
     if doc is None:
         raise ProviderNotConfigured(
-            "Scoped curation requires the backend ANTHROPIC_API_KEY "
-            "or a connected local model endpoint"
+            "Scoped curation requires the backend ANTHROPIC_API_KEY, a connected local "
+            "model endpoint, or SCOPED_MODEL_ENDPOINT set to the endpoint this deployment "
+            "answers scoped lanes on"
         )
     await require_answered_endpoint(doc)
     return llm.local_route(doc["base_url"], model_id or doc["model"], doc["api_key"])
+
+
+async def scoped_deployment_route() -> llm.Route | None:
+    """The box this deployment named for cross-account lanes, probed once per run.
+
+    Set means that address answers every scoped run here and no account's box is
+    consulted for one. Unset means the deployment has made no such decision and the
+    caller falls through to the provider it resolves today. A named box that is not
+    answering raises rather than returning None: the operator's answer to "whose
+    servers hold other people's content" cannot be replaced by whichever provider
+    happens to be reachable (ruling R1's shape, applied one level up).
+    """
+    endpoint = settings.SCOPED_MODEL_ENDPOINT
+    if endpoint is None:
+        return None
+    await require_answered_box(endpoint, settings.SCOPED_MODEL_API_KEY)
+    return llm.local_route(endpoint, settings.SCOPED_MODEL_ID, settings.SCOPED_MODEL_API_KEY)
+
+
+async def describe_scoped_lane(user_id: UUID) -> dict:
+    """Who answers a cross-account scoped lane on this deployment right now, and why.
+
+    Never probes and never resolves a route: this is the decision read off the
+    configuration, for a surface that has to say it without dialing anyone. An endpoint
+    reported as answering is not a promise that it answers. The run still knocks, and
+    `test_describe_scoped_lane_agrees_with_require_route` is what keeps the two from
+    disagreeing about who is next in line.
+
+    Mirrors the real precedence exactly: the deployment's endpoint, then the account's
+    mark (a refusal, in the guard's own sentence), then the deployment's cloud key, then
+    the account's oldest connected box, then a refusal naming every remedy.
+    """
+    endpoint = settings.SCOPED_MODEL_ENDPOINT
+    if endpoint is not None:
+        return {
+            "origin": "deployment_endpoint",
+            "endpoint": endpoint,
+            "model_id": settings.SCOPED_MODEL_ID,
+            "detail": (
+                "This deployment answers scoped curator lanes on its named endpoint "
+                f"{endpoint} (model {settings.SCOPED_MODEL_ID})."
+            ),
+            "inherit_label": f"Default (the endpoint this deployment names: {endpoint})",
+        }
+    if await default_credential_id(user_id) is not None:
+        # The guard's own sentence, imported where it lives so the two surfaces cannot
+        # carry two copies of it. The import is function-local: scoped_curation_service
+        # imports this module at module level, so a top-level import here would cycle.
+        from . import scoped_curation_service
+
+        return {
+            "origin": "refused",
+            "endpoint": None,
+            "model_id": None,
+            "detail": scoped_curation_service.cross_account_refusal("A scoped curator lane"),
+            "inherit_label": (
+                "Default (refused: this account's default model endpoint cannot answer "
+                "cross-account content)"
+            ),
+        }
+    if settings.ANTHROPIC_API_KEY:
+        return {
+            "origin": "deployment_cloud_key",
+            "endpoint": None,
+            "model_id": None,
+            "detail": "This deployment answers scoped curator lanes on its own backend key.",
+            "inherit_label": "Default (the backend's key)",
+        }
+    doc = await local_credential(user_id)
+    if doc is not None:
+        return {
+            "origin": "account_endpoint",
+            "endpoint": doc["base_url"],
+            "model_id": doc["model"],
+            "detail": (
+                "Scoped curator lanes run on this account's oldest connected endpoint, "
+                f"{doc['base_url']}."
+            ),
+            "inherit_label": "Default (this account's oldest connected endpoint)",
+        }
+    return {
+        "origin": "refused",
+        "endpoint": None,
+        "model_id": None,
+        "detail": (
+            "Scoped curation requires the backend ANTHROPIC_API_KEY, a connected local "
+            "model endpoint, or SCOPED_MODEL_ENDPOINT set to the endpoint this deployment "
+            "answers scoped lanes on"
+        ),
+        "inherit_label": "Default (no provider configured)",
+    }
 
 
 async def _flagged_doc(user_id: UUID, credential_id: UUID | None) -> dict:

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, type Curator } from "@/lib/api";
+import { ApiError, type Curator, type ScopedLane } from "@/lib/api";
 import { ConfirmDialogProvider } from "../ConfirmDialog";
 import CuratorsSection from "./CuratorsSection";
 
@@ -60,15 +60,30 @@ function curator(over: Partial<Curator>): Curator {
   };
 }
 
-/** What `listCurators` answers now: the rows plus the account's monthly ceiling.
+/** What `listCurators` answers now: the rows, the account's monthly ceiling, and
+ *  the sentence about who answers a scoped lane right now.
  *
  *  The ceiling describes the account rather than a curator, so it travels on the
  *  envelope and no row carries it. A test that needs an account with no cap passes
  *  null explicitly, because the component has to read that as unlimited and never
- *  as a zero or a numeral it invented.
+ *  as a zero or a numeral it invented. The scoped-lane block is required on every
+ *  envelope: the hosted shape is the default fixture, and a test that cares about
+ *  another origin passes its own.
  */
-function listResponse(curators: Curator[], freeRunsPerMonth: number | null = 10) {
-  return { curators, free_runs_per_month: freeRunsPerMonth };
+const HOSTED_SCOPED_LANE: ScopedLane = {
+  origin: "deployment_cloud_key",
+  endpoint: null,
+  model_id: null,
+  detail: "This deployment answers scoped curator lanes on its own backend key.",
+  inherit_label: "Default (the backend's key)",
+};
+
+function listResponse(
+  curators: Curator[],
+  freeRunsPerMonth: number | null = 10,
+  scopedLane: ScopedLane = HOSTED_SCOPED_LANE,
+) {
+  return { curators, free_runs_per_month: freeRunsPerMonth, scoped_lane: scopedLane };
 }
 
 // The workspace pair every account can have (the shared-wiki one only exists on the
@@ -315,11 +330,38 @@ describe("CuratorsSection model picker", () => {
     const atlas = await rowNamed("Project Atlas");
 
     expect(optionValues((await picker("Model", workspace))!)[0]).toBe(
-      // A scoped lane answers on one provider per run, and a deployment's key is
-      // that provider when it has one, so the default has to say both halves.
-      "Default (the backend’s key, or its oldest connected endpoint)",
+      // A scoped lane answers on one provider per run, and which one that is right
+      // now is the server's answer to read — the picker shows the envelope's string,
+      // never a label the browser composes.
+      HOSTED_SCOPED_LANE.inherit_label,
     );
     expect(optionValues((await picker("Model", atlas))!)[0]).toBe("Inherit the default curator");
+  });
+
+  it("renders the server's scoped-lane sentence and picker label, not a client copy", async () => {
+    const deploymentLane: ScopedLane = {
+      origin: "deployment_endpoint",
+      endpoint: "http://192.168.12.40:8000/v1",
+      model_id: "qwen3-coder",
+      detail:
+        "This deployment answers scoped curator lanes on its named endpoint http://192.168.12.40:8000/v1 (model qwen3-coder).",
+      inherit_label:
+        "Default (the endpoint this deployment names: http://192.168.12.40:8000/v1)",
+    };
+    listCurators.mockResolvedValue(listResponse([WORKSPACE, EXTERNAL, ATLAS, BEANIE], 10, deploymentLane));
+
+    renderSection();
+    await screen.findByText("Workspace curator");
+
+    // The sentence renders once, above the rows, verbatim from the envelope.
+    expect(screen.getAllByText(deploymentLane.detail)).toHaveLength(1);
+    // A scoped row's picker label is the server's string, not the old hard-coded literal.
+    const workspace = await rowNamed("Workspace curator");
+    const select = (await picker("Model", workspace))!;
+    expect(optionValues(select)[0]).toBe(deploymentLane.inherit_label);
+    expect(optionValues(select)).not.toContain(
+      "Default (the backend’s key, or its oldest connected endpoint)",
+    );
   });
 });
 

@@ -7,6 +7,32 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Added
 
+- The two curators that read across accounts now run on a box I name in my own `.env`, or
+  they do not run at all. The External-wiki curator and the workspace Memory curator hold
+  material mixed across every account, so since STAS-511 an account that marks a default
+  local model endpoint gets refused on both lanes — and on the founder stack that mark is
+  set, so the two lanes with the largest backlogs skipped every tick. The operator ruling
+  keeps the mark. What changed is that the decision whose servers hold cross-account
+  content is now the deployment's: `SCOPED_MODEL_ENDPOINT` (an OpenAI-compatible base URL,
+  carrying its version path exactly like a URL connected in Settings), `SCOPED_MODEL_ID`
+  (required with it — which model a server serves is a property of that server, and an
+  invented default would be a request it cannot serve), and optionally
+  `SCOPED_MODEL_API_KEY` (a keyless box is a box; nothing is substituted when it is
+  absent). With the endpoint set, a scoped run dials it before any account credential is
+  consulted, the cross-account guard yields, and a box that is off is a refusal naming the
+  box and the transport's own reason — never a fallback to `ANTHROPIC_API_KEY` or to any
+  account's connected box. The trio is all-or-nothing: a half-configured set refuses the
+  backend at import, naming the variable, because a curator discovering it at tick time is
+  the worst time to learn. Unset is a mode, not an error: hosted prod sets none, so those
+  lanes keep resolving `ANTHROPIC_API_KEY` and the account's boxes exactly as before, and
+  a flagged account still meets the guard — whose sentence now names `SCOPED_MODEL_ENDPOINT`
+  as the lever instead of leaving the mark as the only one. One consequence worth stating
+  plainly: a scoped run on the deployment's endpoint is not metered against the account's
+  monthly free allowance, because what the platform does not pay for is not metered — that
+  follows from the route spending no platform tokens, not from a new exemption. The
+  Curators page now states, in server-written words, which provider answers a scoped lane
+  right now and where that answer came from.
+
 - A local model box is now sized by the person who runs it. Adding an endpoint in
   Settings — Cloud agent model asks one more question: how many tokens its server was
   configured for. That number is stored with the box, shown on its row, and editable there

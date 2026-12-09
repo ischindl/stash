@@ -253,15 +253,23 @@ def _retry_size_error(name: str, arguments: dict) -> dict | None:
 
 
 async def require_route(user_id: UUID, agent: dict | None = None) -> llm.Route:
-    """The one provider this run completes on, answered per account.
+    """The one provider this run completes on, answered per deployment, then per account.
 
-    The backend's own key is the hosted product's provider, and it answers for the
-    accounts that named no box of their own. An account that marked a default model
-    endpoint switches that key off for itself: its box answers, and a box that does not
-    answer is a refusal rather than a run on the platform's key (operator ruling R1).
-    Everything about that precedence lives in
-    :func:`agent_auth.account_route`, which the harness lane, the title lane and the
-    ask lane resolve through too, so no lane of one account can disagree with another.
+    When this deployment names a box for cross-account lanes (`SCOPED_MODEL_ENDPOINT`),
+    that box answers every scoped run here and no account credential is consulted at
+    all: the decision whose servers hold cross-account content is the operator's,
+    made at the deployment level, above any account's own mark. A named box that is
+    not answering is a refusal, exactly as an account's dead box is today.
+
+    With no deployment endpoint the account's own precedence stands: the backend's key
+    is the hosted product's provider, and it answers for the accounts that named no box
+    of their own. An account that marked a default model endpoint switches that key off
+    for itself: its box answers, and a box that does not answer is a refusal rather
+    than a run on the platform's key (operator ruling R1). Everything below that
+    branch lives in :func:`agent_auth.account_route`, which the harness lane, the title
+    lane and the ask lane resolve through too, so no lane of one account can disagree
+    with another. The scoped completion lane deliberately answers ABOVE that function
+    when the deployment has spoken; do not "fix" the branch away.
 
     An agent row may say WHICH box (`credential_id`) and may override its model id,
     but never a base URL or a key — those stay whatever the connect stored. Nothing
@@ -271,6 +279,9 @@ async def require_route(user_id: UUID, agent: dict | None = None) -> llm.Route:
     accepted, because a curator dispatched onto a powered-off endpoint would spend its
     lane's one attempt to report a connection error.
     """
+    deployment_route = await agent_auth.scoped_deployment_route()
+    if deployment_route is not None:
+        return deployment_route
     credential_id = agent.get("credential_id") if agent else None
     return await agent_auth.account_route(
         user_id,
@@ -344,6 +355,18 @@ async def require_run_auth(agent: dict, *, workspace=_UNSET) -> bool:
     return agent_auth.costs_platform_tokens(auth)
 
 
+def cross_account_refusal(lane: str) -> str:
+    """The sentence naming the stand and every way out of it, in one place."""
+    return (
+        f"{lane} cannot run on this account's default local model endpoint: its inputs come "
+        "from other accounts, and an account default cannot isolate them. Name the endpoint "
+        "this deployment answers scoped lanes on by setting SCOPED_MODEL_ENDPOINT to an "
+        "OpenAI-compatible base URL (and SCOPED_MODEL_ID to the model id on it), or clear the "
+        "account's default model endpoint so this lane uses the deployment's provider, or run "
+        "the whole stack on the local box."
+    )
+
+
 async def require_cross_account_lane(agent: dict, workspace=_UNSET) -> None:
     """Refuse a cross-account scoped run for an account that defaults to its own box.
 
@@ -354,7 +377,14 @@ async def require_cross_account_lane(agent: dict, workspace=_UNSET) -> None:
     the backend's key would make the account default's claim false for content this
     account does own; moving it to that account's box would ship other people's content
     to one person's private machine, an egress decision nobody has made. So the run
-    resolves no provider and pays none, and the account is told both ways out.
+    resolves no provider and pays none, and the account is told every way out.
+
+    As STAS-511 left it this was a refusal with two ways out. There are now three, and
+    the deployment's answer outranks the mark entirely: when this deployment names a
+    box for scoped lanes (`SCOPED_MODEL_ENDPOINT`), the guard yields before the mark is
+    read, because the operator has already made the egress decision the guard exists to
+    protect. Whether that box is up is not asked here — `require_route` knocks, and
+    asks before any model turn.
 
     `workspace` is `workspace_for_agent`'s answer for this agent, and it is what makes
     the predicate: only a scoped run reads other accounts' material, so a flagged
@@ -369,6 +399,10 @@ async def require_cross_account_lane(agent: dict, workspace=_UNSET) -> None:
         workspace = await workspace_for_agent(agent)
     if workspace is None:
         return
+    if settings.SCOPED_MODEL_ENDPOINT is not None:
+        # The operator named a box for exactly this content, so the account's default
+        # no longer answers for it and there is nothing to refuse.
+        return
     user_id = UUID(str(agent["user_id"]))
     if await agent_auth.default_credential_id(user_id) is None:
         return
@@ -377,12 +411,7 @@ async def require_cross_account_lane(agent: dict, workspace=_UNSET) -> None:
         if agent["curator_wiki"] == "external"
         else "This workspace's Memory curator"
     )
-    raise agent_auth.ProviderNotConfigured(
-        f"{lane} cannot run on this account's default local model endpoint: its inputs come "
-        "from other accounts, and an account default cannot isolate them. Clear the account's "
-        "default model endpoint so this lane uses the deployment's provider, or run the whole "
-        "stack on the local box."
-    )
+    raise agent_auth.ProviderNotConfigured(cross_account_refusal(lane))
 
 
 def system_prompt(purpose: str) -> str:

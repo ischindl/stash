@@ -80,18 +80,21 @@ async def test_a_thirteenth_sample_ends_the_oldest_ones_effect(pool):
 
 @pytest.mark.asyncio
 async def test_both_ways_of_naming_the_lane_agree(pool, monkeypatch):
-    """`key_for` reads the route that answers; `key_from_configuration` reads the flag.
+    """`key_for` reads the route that answers; `key_from_configuration` reads the settings.
 
     Only the second is available where a budget is decided without a network knock --
-    `drain_budget_of` runs on the feed read path. The two therefore mirror
-    `account_route`'s branch, and this is what keeps that mirror from becoming a second
-    source of truth: both families, both lanes, the same key, in all four states of the
-    two facts that decide it (backend key set or not, account default marked or not).
+    `drain_budget_of` runs on the feed read path. The two therefore mirror the
+    deployment-first precedence, and this is what keeps that mirror from becoming a
+    second source of truth: both families, both lanes, the same key, in every state of
+    the three facts that decide it (deployment endpoint set or not, backend key set or
+    not, account default marked or not).
 
-    The flagged states are the ones this card added: an account that named a box has no
+    The flagged states are the ones STAS-511 added: an account that named a box has no
     `anthropic` lane even when the backend holds a key, so pricing its grant at the
     `anthropic` seed while its samples file under `local` would teach a lane a price it
-    never pays.
+    never pays. The endpoint state is the one STAS-538 added on top: a deployment-named
+    box answers the scoped lanes above every account credential, so with it set the
+    family is `local` whatever the account marked.
 
     A real user row is required, not a bare dict: the flag is a per-account fact, so an
     agent dict with no `user_id` gives the new reader nothing to ask about.
@@ -107,28 +110,40 @@ async def test_both_ways_of_naming_the_lane_agree(pool, monkeypatch):
         name="box",
     )
     agent = {"curator_wiki": None, "user_id": user_id}
-    for hosted in (True, False):
-        monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-test-key" if hosted else None)
-        for flagged in (True, False):
-            await pool.execute(
-                "UPDATE users SET default_local_credential_id = $2 WHERE id = $1",
-                user_id,
-                box_id if flagged else None,
+    for endpoint in (True, False):
+        monkeypatch.setattr(
+            settings, "SCOPED_MODEL_ENDPOINT", "http://deploy-box:8000/v1" if endpoint else None
+        )
+        monkeypatch.setattr(settings, "SCOPED_MODEL_ID", "qwen" if endpoint else None)
+        for hosted in (True, False):
+            monkeypatch.setattr(
+                settings, "ANTHROPIC_API_KEY", "sk-ant-test-key" if hosted else None
             )
-            for wiki in ("internal", "external"):
-                agent["curator_wiki"] = wiki
-                # The route that answers a flagged account is its box whatever the
-                # backend holds, which is exactly what the mirror has to reproduce.
-                route = (
-                    curation.llm.local_route("http://box:8000/v1", "qwen", None)
-                    if flagged
-                    else curation.llm.anthropic_route()
-                    if hosted
-                    else curation.llm.local_route("http://box:8000/v1", "qwen", None)
+            for flagged in (True, False):
+                await pool.execute(
+                    "UPDATE users SET default_local_credential_id = $2 WHERE id = $1",
+                    user_id,
+                    box_id if flagged else None,
                 )
-                assert curator_calibration.key_for(route, agent) == (
-                    await curator_calibration.key_from_configuration(agent)
-                ), f"key={hosted} flagged={flagged} {wiki} answers two ways"
+                for wiki in ("internal", "external"):
+                    agent["curator_wiki"] = wiki
+                    # The route that answers a scoped run is the deployment's box when the
+                    # deployment named one; otherwise the account's box whatever the
+                    # backend holds; otherwise the hosted precedence. The mirror has to
+                    # reproduce exactly that.
+                    if endpoint:
+                        route = curation.llm.local_route("http://deploy-box:8000/v1", "qwen", None)
+                    elif flagged:
+                        route = curation.llm.local_route("http://box:8000/v1", "qwen", None)
+                    elif hosted:
+                        route = curation.llm.anthropic_route()
+                    else:
+                        route = curation.llm.local_route("http://box:8000/v1", "qwen", None)
+                    assert curator_calibration.key_for(route, agent) == (
+                        await curator_calibration.key_from_configuration(agent)
+                    ), (
+                        f"endpoint={endpoint} hosted={hosted} flagged={flagged} {wiki} answers two ways"
+                    )
 
 
 def test_the_founder_wall_buys_four_thousand_five_hundred_characters():

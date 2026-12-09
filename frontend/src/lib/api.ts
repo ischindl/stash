@@ -2812,6 +2812,21 @@ export type Curator = {
   } | null;
 };
 
+/** Who answers a cross-account scoped lane right now, and where that answer came from.
+ *
+ *  `origin` names the lever: the deployment's named endpoint, the deployment's cloud
+ *  key, the account's oldest connected box, or a refusal. `detail` is the server's own
+ *  actionable sentence and `inherit_label` is the sentence a scoped row's model picker
+ *  shows in place of anything the browser would have to guess. The server never probes
+ *  to build this: an endpoint reported as answering is not a promise that it answers. */
+export type ScopedLane = {
+  origin: "deployment_endpoint" | "deployment_cloud_key" | "account_endpoint" | "refused";
+  endpoint: string | null;
+  model_id: string | null;
+  detail: string;
+  inherit_label: string;
+};
+
 /** What `GET /me/curators` answers. The envelope comes back whole rather than
  *  unpacked to just the rows, because the ceiling below describes the account and
  *  no curator row can carry it. */
@@ -2822,6 +2837,10 @@ export type CuratorList = {
    *  fact about the account and not a missing number — a surface renders "no cap"
    *  from it and never substitutes a numeral of its own. */
   free_runs_per_month: number | null;
+  /** Which provider answers a scoped lane right now, and where that answer came
+   *  from. Required on the envelope: every fixture must state it, so the sentence
+   *  the page renders is always the server's and never one the client invented. */
+  scoped_lane: ScopedLane;
 };
 
 export async function listCurators(): Promise<CuratorList> {

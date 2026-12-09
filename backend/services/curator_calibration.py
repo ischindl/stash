@@ -59,18 +59,24 @@ def key_for(route: llm.Route, agent: dict) -> str:
 async def key_from_configuration(agent: dict) -> str:
     """The same key answered without a route, for a caller that must not knock.
 
-    The account's own default answers first, because an account that named a box has no
-    `anthropic` lane at all: pricing its grant at the `anthropic` seed while its samples
-    file under `local` is the two-sources-of-truth defect this function exists to avoid,
-    in the one direction a route would not have caught. Only for an account with no
-    default does the family fall out of `settings.ANTHROPIC_API_KEY`, and no local
-    endpoint is probed to answer a budget question.
+    The endpoint the deployment named answers first, because it answers the scoped
+    lanes above every account credential: with `SCOPED_MODEL_ENDPOINT` set, a scoped
+    run's samples file under `local` no matter which account owns the lane. Next the
+    account's own default, because an account that named a box has no `anthropic` lane
+    at all: pricing its grant at the `anthropic` seed while its samples file under
+    `local` is the two-sources-of-truth defect this function exists to avoid, in the one
+    direction a route would not have caught. Only for an account with no default does
+    the family fall out of `settings.ANTHROPIC_API_KEY`, and no local endpoint is probed
+    to answer a budget question.
 
-    `test_curator_pass_calibration` pins the two namings equal in all four states (key
-    set/unset x default marked/unmarked) for both curator lanes -- the one test that
-    keeps this mirror from becoming a second source of truth.
+    `test_curator_pass_calibration` pins the two namings equal in every state (the
+    deployment endpoint set or not, the backend key set or not, the account default
+    marked or not) for both curator lanes -- the one test that keeps this mirror from
+    becoming a second source of truth.
     """
-    if await agent_auth.default_credential_id(UUID(str(agent["user_id"]))):
+    if settings.SCOPED_MODEL_ENDPOINT is not None:
+        family = "local"
+    elif await agent_auth.default_credential_id(UUID(str(agent["user_id"]))):
         family = "local"
     else:
         family = "anthropic" if settings.ANTHROPIC_API_KEY else "local"

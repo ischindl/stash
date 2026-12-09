@@ -433,3 +433,111 @@ async def test_the_developer_curator_route_states_the_same_cap(
     await get_pool().execute("UPDATE users SET plan = 'free' WHERE id = $1", scope_uid)
     capped = (await client.get("/api/v1/me/developer/curator", headers=scope)).json()
     assert capped["free_runs_per_month"] == settings.FREE_CURATOR_RUNS_PER_MONTH
+
+
+# --- the deployment-named endpoint (STAS-538): the lever the operator names instead ---
+
+DEPLOY_BOX = "http://deploy-box.lan:8000/v1"
+
+
+def _deployment_endpoint_profile(monkeypatch: pytest.MonkeyPatch, *, answering: bool) -> None:
+    """The operator named a box for the scoped lanes; `answering` is the box's mood."""
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ENDPOINT", DEPLOY_BOX)
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ID", "qwen3-coder")
+    monkeypatch.setattr(settings, "SCOPED_MODEL_API_KEY", None)
+
+    async def probe(base_url, api_key):
+        if answering:
+            return {"ok": True, "http_status": 200, "models": ["qwen3-coder"]}
+        return {"ok": False, "http_status": None, "error_detail": "connection refused"}
+
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", probe)
+
+
+async def _flagged_scoped_curator(client: AsyncClient) -> tuple[dict, UUID]:
+    """The founder shape: a scope account that marked a default endpoint, holding a
+    scoped External-wiki curator on the beat right now."""
+    _api_key, _body, workspace = await _developer(client)
+    scope_uid = UUID(workspace["scope_user_id"])
+    credential_id = await agent_auth.store_credential(
+        scope_uid,
+        "local",
+        "endpoint",
+        agent_auth.local_endpoint_secret("http://acct-box.lan:9/v1", "qwen", 32768),
+        name="acct-box",
+    )
+    await agent_auth.set_default_local_credential(scope_uid, credential_id)
+    curator = await agent_service.get_or_create_curator(scope_uid, wiki="external")
+    await _make_due(curator)
+    # Something to read, or the cost gate stops the tick for a reason unrelated to
+    # the provider question this pair of tests asks. The External lane reads
+    # end-user material only, so the row hangs off an end-user of the workspace.
+    end_user_id = await get_pool().fetchval(
+        "INSERT INTO end_users (workspace_id, external_id, name, wiki_folder_id) "
+        "VALUES ($1, 'stas538-end-user', 'End User', $2) RETURNING id",
+        UUID(workspace["id"]),
+        UUID(workspace["external_wiki_folder_id"]),
+    )
+    await get_pool().execute(
+        "INSERT INTO files (owner_user_id,end_user_id,name,content_type,size_bytes,storage_key,"
+        "uploaded_by,extracted_text,extraction_status) "
+        "VALUES ($1,$2,'Scoped backlog','text/plain',12,'test-stas538-upload',$1,"
+        "'END-USER MATERIAL','done')",
+        scope_uid,
+        end_user_id,
+    )
+    return curator, scope_uid
+
+
+@pytest.mark.asyncio
+async def test_a_flagged_scoped_lane_dispatches_once_the_deployment_endpoint_answers(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """The acceptance this card exists for: the mark stays, and the tick dispatches.
+
+    Before STAS-538 the flagged account's scoped lanes skipped every tick behind the
+    cross-account guard. With the deployment's endpoint configured and answering, the
+    guard yields, the route knocks the deployment box only, and the beat queues the run
+    unmetered -- no `skipped_no_credential`, no WARNING.
+    """
+    _self_host_profile(monkeypatch)
+    _deployment_endpoint_profile(monkeypatch, answering=True)
+    dispatched: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_scheduled_agent,
+        "delay",
+        lambda *args, **kwargs: dispatched.append(args),
+    )
+    curator, _scope_uid = await _flagged_scoped_curator(client)
+
+    assert await agent_schedules._run_due() == 1
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == str(curator["id"])
+    # The run was queued and stamped started; no skip, no error, no allowance charge.
+    assert await _outcome(curator["id"]) == ("started", None)
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_deployment_endpoint_is_blamed_on_the_box(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """The guard yields, the route knocks, and the log names the box that is off.
+
+    The cloud key is set on purpose: it is the answer a silent chain would have taken,
+    and it appears nowhere in what the beat says. The WARNING names the deployment's
+    address, so the failure stays visible rather than going silent.
+    """
+    _self_host_profile(monkeypatch)
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-test-key")
+    _deployment_endpoint_profile(monkeypatch, answering=False)
+    curator, _scope_uid = await _flagged_scoped_curator(client)
+
+    with caplog.at_level(logging.WARNING, logger="backend.tasks.agent_schedules"):
+        assert await agent_schedules._run_due() == 0
+
+    said = _warning_lines(caplog)
+    assert any("no runnable model" in m and DEPLOY_BOX in m for m in said), said
+    assert not any("ANTHROPIC_API_KEY" in m for m in said), said
+    assert await _outcome(curator["id"]) == ("skipped_no_credential", None)

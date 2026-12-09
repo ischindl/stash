@@ -1523,3 +1523,48 @@ async def test_changes_endpoint_closes_a_window_at_its_upper_edge(
     )
     assert r.status_code == 400
     assert "ISO" in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_the_curators_list_answers_who_answers_a_scoped_lane(
+    client: AsyncClient, _db_pool, monkeypatch
+):
+    """The envelope's scoped_lane block, pure: the describer never probes.
+
+    Two shapes. The deployment's named endpoint answers, and the block says so with
+    the address and the model it named. An account that marked a default endpoint with
+    no deployment endpoint named is refused, in the guard's own sentence -- the one
+    that now names SCOPED_MODEL_ENDPOINT as the lever.
+    """
+    monkeypatch.setattr(settings, "INTEGRATIONS_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    _key, uid = await _register(client)
+
+    # The deployment-endpoint shape.
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ENDPOINT", "http://deploy-box.lan:8000/v1")
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ID", "qwen3-coder")
+    monkeypatch.setattr(settings, "SCOPED_MODEL_API_KEY", None)
+    r = await client.get("/api/v1/me/curators", headers=_auth(_key))
+    assert r.status_code == 200
+    lane = r.json()["scoped_lane"]
+    assert lane["origin"] == "deployment_endpoint"
+    assert lane["endpoint"] == "http://deploy-box.lan:8000/v1"
+    assert lane["model_id"] == "qwen3-coder"
+    assert lane["detail"]
+    assert lane["inherit_label"]
+
+    # The refused shape: the account marked a default, the deployment named nothing.
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ENDPOINT", None)
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ID", None)
+    credential_id = await agent_auth.store_credential(
+        uid,
+        "local",
+        "endpoint",
+        agent_auth.local_endpoint_secret("http://acct-box.lan:8000/v1", "qwen", 32768),
+        name="acct-box",
+    )
+    await agent_auth.set_default_local_credential(uid, credential_id)
+    r = await client.get("/api/v1/me/curators", headers=_auth(_key))
+    assert r.status_code == 200
+    lane = r.json()["scoped_lane"]
+    assert lane["origin"] == "refused"
+    assert "SCOPED_MODEL_ENDPOINT" in lane["detail"]

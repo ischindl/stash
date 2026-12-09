@@ -110,7 +110,8 @@ Before starting:
   the provider instead, and a connected endpoint is then never consulted, so a run
   never changes provider halfway through and with it the machine that holds your
   customers' material -- for an account that has marked no default box of its own
-  (see the "default model endpoint" bullet below), which is the one case where this
+  (see the "default model endpoint" bullet below) and for a deployment that names
+  `SCOPED_MODEL_ENDPOINT` (see the bullet after it), which are the cases where this
   order is not the whole story. With neither, every scheduled curator skips
   every tick — the backend logs `no runnable model` at WARNING and each curator
   row reads `No model connected` until a model exists.
@@ -171,12 +172,31 @@ Before starting:
   - The two answers that are not one account's to route: the shared-wiki curator's
     external-wiki lane and the workspace Memory lane read material mixed across every
     end user, so they refuse for a flagged account instead of sending other people's
-    material to one member's box, and the single-sign-on business chat has no account
-    behind it at all.
+    material to one member's box -- unless the deployment names a box for them with
+    `SCOPED_MODEL_ENDPOINT` (the bullet after this list), and the single-sign-on
+    business chat has no account behind it at all.
   - Per-token streaming of a tool-using answer stays an Anthropic affordance. A box
     behind the OpenAI wire hands a round back whole, so an account on its own box sees
     each round arrive as one block of text; the tools, their results, and the order they
     arrive in are the same on both.
+- The two scoped curator lanes -- the shared-wiki curator's external-wiki lane and
+  the workspace Memory lane -- can run on an endpoint THIS DEPLOYMENT names, resolved
+  ahead of any account credential: `SCOPED_MODEL_ENDPOINT` (an OpenAI-compatible base
+  URL carrying its version path, exactly like a URL connected in Settings),
+  `SCOPED_MODEL_ID` (required with it -- which model a server serves is a property of
+  that server, and an invented default would be a request it cannot serve), and
+  optionally `SCOPED_MODEL_API_KEY` (a keyless box is a box; nothing is substituted
+  when it is absent). The trio is all-or-nothing: a half-configured set refuses the
+  backend at import. With it set, a scoped run never resolves an account-selected box
+  -- the decision whose servers hold cross-account content is the operator's -- and a
+  box that is off is a refusal naming the box and the transport's own reason, never a
+  fallback to `ANTHROPIC_API_KEY` or to any account credential. A run on the
+  deployment's endpoint is not metered against the account's monthly allowance: what
+  the platform does not pay for is not metered. The Curators page states which
+  provider answers a scoped lane right now and where that answer came from. Unset is a
+  mode, not an error: the lanes keep the provider they resolve today, the guard keeps
+  refusing a flagged account, and its sentence now names `SCOPED_MODEL_ENDPOINT` as
+  the lever. Hosted prod sets none, so hosted behavior is unchanged.
 - Leave `STRIPE_SECRET_KEY` unset and this installation evaluates no plan anywhere.
   Billing exists only while that key is set. Without it there is nothing to charge, so
   there is no plan to enforce: no cap on connected accounts, no monthly curator

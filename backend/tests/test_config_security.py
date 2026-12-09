@@ -212,3 +212,56 @@ def test_every_oauth_redirect_uri_setting_uses_the_managed_validator():
     assert len(assignments) >= 8
     for name, parser in assignments:
         assert parser == "parse_oauth_redirect_uri", name
+
+
+def test_scoped_model_trio_is_all_none_when_unset(monkeypatch):
+    monkeypatch.delenv("SCOPED_MODEL_ENDPOINT", raising=False)
+    monkeypatch.delenv("SCOPED_MODEL_ID", raising=False)
+    monkeypatch.delenv("SCOPED_MODEL_API_KEY", raising=False)
+
+    from backend.config import parse_scoped_model_endpoint, parse_scoped_model_value
+
+    endpoint = parse_scoped_model_endpoint()
+    assert endpoint is None
+    assert parse_scoped_model_value("SCOPED_MODEL_ID", endpoint, required=True) is None
+    assert parse_scoped_model_value("SCOPED_MODEL_API_KEY", endpoint, required=False) is None
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "env", "match"),
+    [
+        # A companion of no endpoint names nothing to attach to.
+        (
+            None,
+            {"SCOPED_MODEL_ID": "qwen"},
+            "SCOPED_MODEL_ID is set but SCOPED_MODEL_ENDPOINT is not",
+        ),
+        (
+            None,
+            {"SCOPED_MODEL_API_KEY": "sk-box"},
+            "SCOPED_MODEL_API_KEY is set but SCOPED_MODEL_ENDPOINT is not",
+        ),
+        # The endpoint without its required companion refuses at import.
+        (
+            "http://192.168.12.40:8000/v1",
+            {},
+            "SCOPED_MODEL_ID must be set when SCOPED_MODEL_ENDPOINT is set",
+        ),
+        # A host-less value is not an endpoint.
+        ("not-a-url", {}, "SCOPED_MODEL_ENDPOINT must be an http or https URL with a host"),
+    ],
+)
+def test_scoped_model_half_configurations_refuse_at_import(monkeypatch, endpoint, env, match):
+    from backend.config import parse_scoped_model_endpoint, parse_scoped_model_value
+
+    for name in ("SCOPED_MODEL_ENDPOINT", "SCOPED_MODEL_ID", "SCOPED_MODEL_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    if endpoint is not None:
+        monkeypatch.setenv("SCOPED_MODEL_ENDPOINT", endpoint)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(RuntimeError, match=match):
+        resolved = parse_scoped_model_endpoint()
+        parse_scoped_model_value("SCOPED_MODEL_ID", resolved, required=True)
+        parse_scoped_model_value("SCOPED_MODEL_API_KEY", resolved, required=False)

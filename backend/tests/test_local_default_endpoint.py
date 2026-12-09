@@ -571,6 +571,8 @@ async def test_a_cross_account_lane_refuses_a_flagged_account_and_pays_nothing(
     said = str(refused.value)
     assert "External-wiki" in said
     assert "default model endpoint" in said
+    # The refusal now names the lever the operator could set instead of clearing the mark.
+    assert "SCOPED_MODEL_ENDPOINT" in said
     assert knocks == []
 
     # Unflagged: the scoped lane resolves the deployment's provider, untouched.
@@ -626,6 +628,7 @@ async def test_the_scoped_run_body_refuses_a_flagged_account_before_it_resolves_
     said = str(refused.value)
     assert "External-wiki" in said
     assert "default model endpoint" in said
+    assert "SCOPED_MODEL_ENDPOINT" in said
     assert knocks == []
 
 
@@ -721,3 +724,180 @@ async def test_the_memory_run_now_route_refuses_a_scoped_curator_and_a_personal_
     assert mine.status_code == 202, mine.text
     curator = await agent_service.get_or_create_curator(personal)
     assert started == [curator["id"]]
+
+
+# --- the deployment-named endpoint (STAS-538): the operator's answer outranks the mark ---
+
+DEPLOY_BOX = "http://deploy-box.lan:8000/v1"
+DEPLOY_MODEL = "qwen3-coder"
+
+
+def _deployment_profile(
+    monkeypatch, *, endpoint=DEPLOY_BOX, model=DEPLOY_MODEL, key="sk-deploy-key"
+):
+    """The deployment half of the shape: the operator named a box for scoped lanes."""
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ENDPOINT", endpoint)
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ID", model)
+    monkeypatch.setattr(settings, "SCOPED_MODEL_API_KEY", key)
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_endpoint_wins_over_a_flagged_account_default(
+    client: AsyncClient, _db_pool, monkeypatch
+):
+    """The operator ruling: the mark stays, and the deployment's box answers anyway.
+
+    The account is flagged exactly as the founder stack is, the cloud key is set, and
+    both of the account's boxes are connected. The scoped route still answers at the
+    deployment's address, unmetered, and not one of the account's addresses is knocked.
+    """
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-platform-key")
+    _deployment_profile(monkeypatch)
+    knocks: list[str] = []
+
+    async def counting_probe(base_url, api_key):
+        knocks.append(base_url)
+        return await _box_answers(base_url, api_key)
+
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", counting_probe)
+    monkeypatch.setattr(llm, "_get_client", _never_anthropic)
+    _key, uid = await _register(client)
+    _qwen, deepseek = await _two_boxes(uid)
+    marked = await agent_auth.set_default_local_credential(uid, deepseek)
+
+    route = await curation.require_route(uid, None)
+
+    assert route.route_class == "local"
+    assert route.costs_platform_tokens is False
+    assert route.base_url == DEPLOY_BOX
+    assert route.model == DEPLOY_MODEL
+    assert knocks == [DEPLOY_BOX]
+    # The ruling keeps the mark: nothing here clears it.
+    assert await agent_auth.default_credential_id(uid) == marked == deepseek
+    # And the guard yields: the deployment's decision stands in for the mark's refusal.
+    await curation.require_cross_account_lane(
+        {"user_id": uid, "curator_wiki": "external"}, workspace={"id": None}
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_deployment_endpoint_refuses_and_dials_nothing_else(
+    client: AsyncClient, _db_pool, monkeypatch
+):
+    """A named box that is off is a refusal, never a fallback (requirement 3).
+
+    The cloud key is set and the account's box is connected -- both are the answers a
+    silent chain would have taken. Neither is: the run refuses naming the deployment
+    address, and the knock count is exactly one.
+    """
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-platform-key")
+    dead = "http://deploy-box-off.lan:9/v1"
+    _deployment_profile(monkeypatch, endpoint=dead, key=None)
+    knocks: list[str] = []
+
+    async def refusing_probe(base_url, api_key):
+        knocks.append(base_url)
+        return {"ok": False, "http_status": None, "error_detail": "connection refused"}
+
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", refusing_probe)
+    monkeypatch.setattr(llm, "_get_client", _never_anthropic)
+    _key, uid = await _register(client)
+    _qwen, deepseek = await _two_boxes(uid)
+    await agent_auth.set_default_local_credential(uid, deepseek)
+    await agent_auth.store_credential(uid, "anthropic", "api_key", "sk-ant-byo", name="anthropic")
+
+    with pytest.raises(agent_auth.ProviderNotConfigured) as refused:
+        await curation.require_route(uid, None)
+
+    said = str(refused.value)
+    assert dead in said
+    assert "is not answering: " in said
+    assert knocks == [dead]
+
+
+@pytest.mark.asyncio
+async def test_the_deployment_endpoint_overrides_the_rows_pin(
+    client: AsyncClient, _db_pool, monkeypatch
+):
+    """A row pinning a box still dials the deployment's address for a scoped lane.
+
+    The pin names which box the ACCOUNT would dial; the deployment's endpoint is a
+    level above the account, so the pinned box is never knocked for the scoped run.
+    """
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-platform-key")
+    _deployment_profile(monkeypatch)
+    knocks: list[str] = []
+
+    async def counting_probe(base_url, api_key):
+        knocks.append(base_url)
+        return await _box_answers(base_url, api_key)
+
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", counting_probe)
+    monkeypatch.setattr(llm, "_get_client", _never_anthropic)
+    _key, uid = await _register(client)
+    _qwen, deepseek = await _two_boxes(uid)
+    await agent_auth.set_default_local_credential(uid, deepseek)
+    agent = {"curator_wiki": "internal", "model_id": "deepseek-v4", "credential_id": deepseek}
+
+    route = await curation.require_route(uid, agent)
+
+    assert route.base_url == DEPLOY_BOX
+    assert route.model == DEPLOY_MODEL
+    assert knocks == [DEPLOY_BOX]
+
+
+@pytest.mark.asyncio
+async def test_describe_scoped_lane_agrees_with_require_route(
+    client: AsyncClient, _db_pool, monkeypatch
+):
+    """The describer and the resolver name the same provider in every shape.
+
+    The four shapes are the four origins: the deployment's endpoint, a marked account
+    the guard refuses, the deployment's cloud key, and the account's oldest box. Where
+    the resolver raises (the marked shape, refused by the guard rather than the route),
+    the describer refuses in the same sentence; where it answers, the describer's
+    origin and endpoint are the route's.
+    """
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", _box_answers)
+    monkeypatch.setattr(llm, "_get_client", _never_anthropic)
+    _key, uid = await _register(client)
+    qwen, deepseek = await _two_boxes(uid)
+
+    # 1. deployment endpoint set: it answers even for the marked account.
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-platform-key")
+    _deployment_profile(monkeypatch)
+    await agent_auth.set_default_local_credential(uid, deepseek)
+    described = await agent_auth.describe_scoped_lane(uid)
+    assert described["origin"] == "deployment_endpoint"
+    assert described["endpoint"] == DEPLOY_BOX
+    route = await curation.require_route(uid, None)
+    assert route.base_url == DEPLOY_BOX
+    assert route.route_class == "local"
+
+    # 2. marked, no endpoint: the guard refuses, and the describer refuses with it.
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ENDPOINT", None)
+    monkeypatch.setattr(settings, "SCOPED_MODEL_ID", None)
+    described = await agent_auth.describe_scoped_lane(uid)
+    assert described["origin"] == "refused"
+    assert "SCOPED_MODEL_ENDPOINT" in described["detail"]
+    with pytest.raises(agent_auth.ProviderNotConfigured):
+        await curation.require_run_auth(
+            {"user_id": uid, "curator_wiki": "external"}, workspace={"id": None}
+        )
+
+    # 3. unmarked with the cloud key: the hosted shape, metered on the platform's key.
+    await agent_auth.set_default_local_credential(uid, None)
+    described = await agent_auth.describe_scoped_lane(uid)
+    assert described["origin"] == "deployment_cloud_key"
+    route = await curation.require_route(uid, None)
+    assert route.route_class == "anthropic"
+    assert route.costs_platform_tokens is True
+
+    # 4. unmarked, no key: the account's oldest connected box answers.
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", None)
+    described = await agent_auth.describe_scoped_lane(uid)
+    assert described["origin"] == "account_endpoint"
+    assert described["endpoint"] == QWEN_BOX
+    route = await curation.require_route(uid, None)
+    assert route.route_class == "local"
+    assert route.base_url == QWEN_BOX

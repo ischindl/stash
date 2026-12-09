@@ -12,6 +12,7 @@ import {
   patchCurator,
   type Curator,
   type ModelEndpoint,
+  type ScopedLane,
   type SessionFolder,
 } from "@/lib/api";
 import { curatorAllowanceLine } from "@/lib/curator-allowance";
@@ -54,6 +55,9 @@ export default function CuratorsSection() {
   // line that renders it lives inside each row, and a row only exists once the
   // fetch that carried this value has resolved.
   const [freeRunsPerMonth, setFreeRunsPerMonth] = useState<number | null>(null);
+  // Which provider answers a scoped lane right now, and where that answer came from.
+  // The server writes the sentence; the page never composes one of its own.
+  const [scopedLane, setScopedLane] = useState<ScopedLane | null>(null);
   const [endpoints, setEndpoints] = useState<ModelEndpoint[]>([]);
   const [folders, setFolders] = useState<SessionFolder[]>([]);
   const [loading, setLoading] = useState(true);
@@ -66,6 +70,7 @@ export default function CuratorsSection() {
       .then(([curatorList, status, folderRows]) => {
         setCurators(curatorList.curators);
         setFreeRunsPerMonth(curatorList.free_runs_per_month);
+        setScopedLane(curatorList.scoped_lane);
         setEndpoints(status.endpoints);
         setFolders(folderRows.folders);
         setLoadError(null);
@@ -93,8 +98,9 @@ export default function CuratorsSection() {
       </div>
       {loading ? (
         <div className="text-sm text-muted-foreground">Loading…</div>
-      ) : (
+      ) : scopedLane ? (
         <div className="space-y-3">
+          <p className="text-[12.5px] text-muted-foreground">{scopedLane.detail}</p>
           <ul className="space-y-3">
             {curators.map((curator) => (
               <CuratorRow
@@ -102,13 +108,14 @@ export default function CuratorsSection() {
                 curator={curator}
                 endpoints={endpoints}
                 freeRunsPerMonth={freeRunsPerMonth}
+                scopedInheritLabel={scopedLane.inherit_label}
                 onChanged={refresh}
               />
             ))}
           </ul>
           <CreateCurator folders={folders} curatedFolderIds={curatedFolderIds} onCreated={refresh} />
         </div>
-      )}
+      ) : null}
       {loadError && <p className="text-[12px] text-error">{loadError}</p>}
     </section>
   );
@@ -127,11 +134,13 @@ function CuratorRow({
   curator,
   endpoints,
   freeRunsPerMonth,
+  scopedInheritLabel,
   onChanged,
 }: {
   curator: Curator;
   endpoints: ModelEndpoint[];
   freeRunsPerMonth: number | null;
+  scopedInheritLabel: string;
   onChanged: () => void;
 }) {
   const confirm = useConfirm();
@@ -283,10 +292,11 @@ function CuratorRow({
           inheritLabel={
             isFolderCurator
               ? "Inherit the default curator"
-              : // A scoped lane answers on exactly one provider per run, and the backend's
-                // own key is that provider whenever the deployment has one: naming only the
-                // oldest endpoint here would promise a box that the next run never dials.
-                "Default (the backend’s key, or its oldest connected endpoint)"
+              : // A scoped lane answers on exactly one provider per run, and which one
+                // that is — the deployment's named endpoint, the deployment's key, the
+                // account's oldest box, or a refusal — is the server's answer to read,
+                // never a string the browser composes.
+                scopedInheritLabel
           }
           onChange={chooseModel}
         />

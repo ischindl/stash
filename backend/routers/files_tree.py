@@ -438,7 +438,7 @@ async def list_scope_curators(
     watermark, last outcome, next run, and (for folder curators) how much of
     their scoped feed is still unread."""
     from ..config import settings
-    from ..services import agent_service, billing_service
+    from ..services import agent_auth, agent_service, billing_service
 
     await _check_scope_access(scope_user_id, current_user["id"])
     curators = await agent_service.list_curators(scope_user_id)
@@ -482,7 +482,14 @@ async def list_scope_curators(
                 scope_user_id, c, folder_id=UUID(folder_id)
             )
         out.append(entry)
-    return {"curators": out, "free_runs_per_month": free_runs_per_month}
+    # Which provider answers a scoped lane right now, and where that answer came from,
+    # keyed on the same scope the rows above belong to: the sentence describes the lanes
+    # it is rendered beside, so it reads the scope's account, never the viewer's.
+    return {
+        "curators": out,
+        "free_runs_per_month": free_runs_per_month,
+        "scoped_lane": await agent_auth.describe_scoped_lane(scope_user_id),
+    }
 
 
 @router.post("/curators", status_code=201)

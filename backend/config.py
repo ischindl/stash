@@ -6,7 +6,7 @@ Defaults are chosen for local development with ./start.sh.
 
 import os
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
@@ -148,6 +148,36 @@ def parse_oauth_redirect_uri(name: str, managed_auth_enabled: bool) -> str | Non
         return None
     if managed_auth_enabled:
         return parse_https_url(name, value)
+    return value
+
+
+def parse_scoped_model_endpoint() -> str | None:
+    """The box this deployment answers cross-account curator lanes on.
+
+    Unset is a mode, not an error: with no value those lanes resolve the deployment's
+    provider exactly as they do today. A value must name a server, so a string with no
+    scheme or no host is refused at import.
+    """
+    raw = (os.getenv("SCOPED_MODEL_ENDPOINT") or "").strip()
+    if not raw:
+        return None
+    if urlsplit(raw).scheme not in ("http", "https") or not urlsplit(raw).netloc:
+        raise RuntimeError(
+            "SCOPED_MODEL_ENDPOINT must be an http or https URL with a host, naming the "
+            "same base URL you would connect in Settings (e.g. http://192.168.12.40:8000/v1)"
+        )
+    return raw
+
+
+def parse_scoped_model_value(name: str, endpoint: str | None, *, required: bool) -> str | None:
+    """One companion of `SCOPED_MODEL_ENDPOINT`, refused when it names nothing to attach to."""
+    value = (os.getenv(name) or "").strip() or None
+    if endpoint is None:
+        if value is not None:
+            raise RuntimeError(f"{name} is set but SCOPED_MODEL_ENDPOINT is not")
+        return None
+    if required and value is None:
+        raise RuntimeError(f"{name} must be set when SCOPED_MODEL_ENDPOINT is set")
     return value
 
 
@@ -356,6 +386,23 @@ class Settings:
     ANTHROPIC_API_KEY: str | None = os.getenv("ANTHROPIC_API_KEY")
     ANTHROPIC_MODEL: str = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
     ANTHROPIC_FAST_MODEL: str = os.getenv("ANTHROPIC_FAST_MODEL", "claude-haiku-4-5")
+
+    # --- LLM (the box cross-account curator lanes must dial) ---
+    # An account's default model endpoint may not answer for content that crosses
+    # accounts, so the operator names the box that does. Absence is a mode: with no
+    # value those lanes keep the provider they resolve today (hosted prod sets none).
+    # The base URL carries its version path, exactly like a URL connected in Settings:
+    # `llm.local_route` appends `/chat/completions` and the probe appends `/models`.
+    SCOPED_MODEL_ENDPOINT: str | None = parse_scoped_model_endpoint()
+    # Required with the endpoint: which model on it is a property of that server, and a
+    # default here would be an invented number arriving as a request it cannot serve.
+    SCOPED_MODEL_ID: str | None = parse_scoped_model_value(
+        "SCOPED_MODEL_ID", SCOPED_MODEL_ENDPOINT, required=True
+    )
+    # Optional: a keyless box is a box. Nothing is substituted when it is absent.
+    SCOPED_MODEL_API_KEY: str | None = parse_scoped_model_value(
+        "SCOPED_MODEL_API_KEY", SCOPED_MODEL_ENDPOINT, required=False
+    )
 
     # --- LLM (Gemini) — PDF vision transcription (services/pdf_ocr.py) ---
     GEMINI_API_KEY: str | None = os.getenv("GEMINI_API_KEY")
