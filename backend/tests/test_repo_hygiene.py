@@ -38,6 +38,10 @@ REQUIRED_IGNORED = (
     "celerybeat-schedule",
     "celerybeat-schedule-shm",
     "celerybeat-schedule-wal",
+    # `.gitignore` matches `.env.bak*`; a dated credential copy (this name is
+    # one) must stay out of `git add`. Narrowing that wildcard to the literal
+    # `.env.bak` must fail this suite, not rot quietly (STAS-541, STAS-548).
+    ".env.bak-20261231-rotation",
 )
 
 
