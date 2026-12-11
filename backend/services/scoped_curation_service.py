@@ -348,10 +348,16 @@ async def require_run_auth(agent: dict, *, workspace=_UNSET) -> bool:
     other lane is metered exactly when the credential this run dials is not the
     customer's own endpoint — the answer
     `agent_auth.costs_platform_tokens` reads off the `RunAuth` that `resolve`
-    returned. The arguments passed to `resolve` here stay as they are (no
-    `model_id`, no `credential_id`): a curator whose row carries a stale pin runs
-    today, and naming the pin would turn that into a hard error. The manual
-    "Run now" route does name them, on purpose.
+    returned. The gate names what the row names: a row carrying a
+    `credential_id`/`model_id` pin passes both to `resolve`, so the endpoint the
+    beat dials is the endpoint the row names, never the account default quietly
+    standing in for a stale pin (STAS-552: the silent switch to the account
+    default is what stranded the whole backfill behind one dead box). A pin that
+    no longer resolves is a broken reference, refused in the lane's own name as
+    `ProviderNotConfigured` — the type the beat already catches per lane — and it
+    costs that lane one tick and no other lane any tick. The turn body and the
+    scoped branch already name the pin the same way; this is the one site in the
+    resolution family that did not.
     """
     if workspace is _UNSET:
         workspace = await workspace_for_agent(agent)
@@ -359,7 +365,34 @@ async def require_run_auth(agent: dict, *, workspace=_UNSET) -> bool:
     if workspace is not None:
         route = await require_route(UUID(str(agent["user_id"])), agent)
         return route.costs_platform_tokens
-    auth = await agent_auth.resolve(UUID(str(agent["user_id"])), agent["model_provider"])
+    credential_id = agent.get("credential_id")
+    try:
+        auth = await agent_auth.resolve(
+            UUID(str(agent["user_id"])),
+            agent["model_provider"],
+            credential_id=UUID(str(credential_id)) if credential_id is not None else None,
+            model_id=agent.get("model_id"),
+        )
+    except (RuntimeError, ValueError) as e:
+        # The two types `_pinned_auth` raises for a pin that no longer resolves
+        # (foreign/deleted credential, wrong-kind credential, provider mismatch).
+        # They are not the types the beat catches, so letting them escape would
+        # abort the whole sweep and strand every later due lane for the tick.
+        raise agent_auth.ProviderNotConfigured(
+            f"lane {agent['id']} (provider {agent['model_provider']}, model {agent.get('model_id')}) "
+            f"pins credential {credential_id}, which no longer resolves ({e}); "
+            f"re-pin this lane to a stored local endpoint or clear its pin"
+        ) from e
+    if credential_id is not None:
+        # The one observable that makes the dialed endpoint measurable: the log
+        # line for a pinned lane carries the same base_url its credential names.
+        logger.info(
+            "agent schedule: lane %s dials %s (credential %s, model %s)",
+            agent["id"],
+            auth.endpoint,
+            credential_id,
+            agent.get("model_id"),
+        )
     return agent_auth.costs_platform_tokens(auth)
 
 

@@ -18,7 +18,10 @@ The probe seam is `agent_auth.probe_local_endpoint`, and the cloud seam is
 "no cloud request" here says it about the call that would have been made.
 """
 
+import logging
 import socket
+import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -27,18 +30,23 @@ from cryptography.fernet import Fernet
 from httpx import AsyncClient
 
 from backend.config import settings
+from backend.database import get_pool
 from backend.services import (
     agent_auth,
     agent_service,
     billing_service,
     curation_service,
     llm,
+    memory_service,
+    sprite_agent_service,
     sprite_service,
 )
 from backend.services import harness as harness_mod
 from backend.services import scoped_curation_service as curation
+from backend.tasks import agent_schedules
 from backend.tasks.agent_schedules import run_curator_now
 
+from .conftest import FakeRedis
 from .test_curator import _auth, _register
 from .test_developer_platform import _developer
 
@@ -901,3 +909,145 @@ async def test_describe_scoped_lane_agrees_with_require_route(
     route = await curation.require_route(uid, None)
     assert route.route_class == "local"
     assert route.base_url == QWEN_BOX
+
+
+# --- the scheduled run dials the box its lane names (STAS-552) ---
+
+
+def _beat_profile(monkeypatch):
+    """The founder stack's shape and the beat's seams: local exec, the platform key
+    held as the fallback answer a silent switch would have taken, and the run
+    lock's Redis faked because CI provisions none."""
+    monkeypatch.setattr(settings, "AGENT_EXEC_MODE", "local")
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-platform-key")
+    monkeypatch.setattr(sprite_service, "local_box_home", lambda: Path("/tmp/fake-box-home"))
+    monkeypatch.setattr(sprite_agent_service, "_get_redis", lambda: FakeRedis())
+
+
+async def _pinned_scheduled_curator(user_id, credential_id, model_id) -> dict:
+    """A curator on the beat right now, pinned to one box, with work to read.
+
+    `workspace_for_agent` answers None for this row (the account holds no workspace
+    row with an External wiki), so the scheduled gate resolves it through the
+    non-scoped branch under test -- the same branch the intake's folder-shaped wiki
+    lanes take, because a folder curator carries `curator_folder_id`.
+    """
+    agent = await agent_service.get_or_create_curator(user_id)
+    await get_pool().execute(
+        "UPDATE agents SET schedule_cron = '* * * * *', last_run_at = $2, "
+        "model_provider = 'local', model_id = $3, credential_id = $4 WHERE id = $1",
+        agent["id"],
+        datetime.now(UTC) - timedelta(minutes=5),
+        model_id,
+        credential_id,
+    )
+    await memory_service.push_event(
+        user_id, "test", "user_message", "hello", user_id, f"sess-{uuid.uuid4()}"
+    )
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_run_dials_the_pinned_box_not_the_account_default(
+    client: AsyncClient, _db_pool, monkeypatch, caplog: pytest.LogCaptureFixture
+):
+    """Acceptance criteria 1 and 2 in one measurement: two created endpoints, the
+    lane pinned to the second, and the scheduled run dials the pinned one.
+
+    The account marked the qwen box as its default -- the live account's shape, and
+    exactly the box a silent switch to the account default would dial. The dial
+    line the gate logs must name the pinned box's endpoint, and the account default
+    must never be knocked on.
+    """
+    _beat_profile(monkeypatch)
+    knocks: list[str] = []
+    _counting_probe(monkeypatch, knocks)
+    _key, uid = await _register(client)
+    qwen, deepseek = await _two_boxes(uid)
+    await agent_auth.set_default_local_credential(uid, qwen)
+    dispatched: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_scheduled_agent,
+        "delay",
+        lambda *args, **kwargs: dispatched.append(args),
+    )
+    agent = await _pinned_scheduled_curator(uid, deepseek, "deepseek-v4")
+
+    with caplog.at_level(logging.INFO, logger="backend.services.scoped_curation_service"):
+        assert await agent_schedules._run_due() == 1
+
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == str(agent["id"])
+    assert knocks == [DEEPSEEK_BOX], "the pinned box answers; the account default is never knocked"
+    dial_lines = [r.getMessage() for r in caplog.records if "dials" in r.getMessage()]
+    assert any(DEEPSEEK_BOX in m and str(agent["id"]) in m for m in dial_lines), dial_lines
+
+
+@pytest.mark.asyncio
+async def test_a_broken_pin_costs_one_lane_not_the_sweep(
+    client: AsyncClient, _db_pool, monkeypatch, caplog: pytest.LogCaptureFixture
+):
+    """A pin that no longer resolves refuses its own lane, and the sweep moves on.
+
+    The translated refusal is `ProviderNotConfigured`, the type the beat already
+    catches per lane inside the per-agent flow: this lane files
+    `skipped_no_credential` with a WARNING naming the lane and the credential, and
+    a second due lane whose row names no credential still dispatches in the same
+    tick. This test fails if anyone lets the resolver's `RuntimeError` escape the
+    gate, because the `_run_due` loop catches only `TurnInProgress`.
+    """
+    _beat_profile(monkeypatch)
+    knocks: list[str] = []
+    _counting_probe(monkeypatch, knocks)
+    _key, uid = await _register(client)
+    qwen, deepseek = await _two_boxes(uid)
+    await agent_auth.set_default_local_credential(uid, qwen)
+    broken = await _pinned_scheduled_curator(uid, deepseek, "deepseek-v4")
+    # The pinned credential stops being an endpoint: the row now carries a
+    # broken reference. (Deleting it is refused by agents_credential_id_fkey,
+    # so the wrong-kind form of the same broken pin is what this measures.)
+    await get_pool().execute(
+        "UPDATE user_agent_credentials SET kind = 'api_key' WHERE id = $1", deepseek
+    )
+
+    # A second due lane on another account whose row names no credential resolves
+    # normally, through the same beat. Its box carries its own URL so a knock on
+    # it can never be confused with the broken lane's boxes.
+    healthy_box = "http://healthy-box.lan:8000/v1"
+    _key2, uid2 = await _register(client)
+    box2 = await agent_auth.store_credential(
+        uid2,
+        "local",
+        "endpoint",
+        agent_auth.local_endpoint_secret(healthy_box, "qwen", WINDOW),
+        name="healthy-box",
+    )
+    await agent_auth.set_default_local_credential(uid2, box2)
+    healthy = await _pinned_scheduled_curator(uid2, None, None)
+
+    dispatched: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_scheduled_agent,
+        "delay",
+        lambda *args, **kwargs: dispatched.append(args),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="backend.tasks.agent_schedules"):
+        assert await agent_schedules._run_due() == 1
+
+    row = await get_pool().fetchrow(
+        "SELECT last_run_outcome FROM agents WHERE id = $1", broken["id"]
+    )
+    assert row["last_run_outcome"] == "skipped_no_credential"
+    said = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "backend.tasks.agent_schedules" and r.levelno >= logging.WARNING
+    ]
+    assert any(str(broken["id"]) in m and str(deepseek) in m for m in said), said
+    # Neither of the broken lane's boxes is dialled: the broken pin is refused in
+    # the lane's own name, never resolved elsewhere. The healthy lane's own box is.
+    assert QWEN_BOX not in knocks
+    assert DEEPSEEK_BOX not in knocks
+    assert healthy_box in knocks
+    assert dispatched == [(str(healthy["id"]), dispatched[0][1])]

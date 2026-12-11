@@ -1047,9 +1047,9 @@ async def test_a_project_curator_in_an_activated_workspace_keeps_its_own_lane(
 
     assert await scoped_curation_service.workspace_for_agent(agent) is None
 
-    # Its gate is any runnable credential; which box the run then asks is the
-    # row's pin, applied where the run resolves its credential — so the pin is
-    # asserted on the turn the scheduler actually builds, not on the preflight.
+    # The gate and the turn now agree on one box (STAS-552): the preflight names
+    # the row's own pin, so the endpoint the beat dials is the endpoint the row
+    # names, and the pin is asserted here on the gate call itself.
     calls: list[dict] = []
     real = agent_auth.resolve
 
@@ -1071,7 +1071,9 @@ async def test_a_project_curator_in_an_activated_workspace_keeps_its_own_lane(
 
     monkeypatch.setattr(agent_auth, "resolve", spy)
     await scoped_curation_service.require_run_auth(agent)
-    assert calls == [{"prefer_provider": "local", "model_id": None, "credential_id": None}]
+    assert calls == [{"prefer_provider": "local", "model_id": "qwen", "credential_id": box}], (
+        "the gate resolves the row's own pin, not the account default"
+    )
 
     monkeypatch.setattr(agent_auth, "resolve", real)
     auth = await agent_auth.resolve(scope, **calls[0])
