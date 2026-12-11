@@ -798,7 +798,11 @@ async def drain_budget_of(agent: dict) -> int:
     rate, _source = await curator_calibration.price(
         await curator_calibration.key_from_configuration(agent)
     )
-    return scoped_curation_service.input_budget(agent_service.run_wall_seconds(agent), rate)
+    return scoped_curation_service.input_budget(
+        agent_service.run_wall_seconds(agent),
+        rate,
+        max_chars=scoped_curation_service.max_pass_input_chars(agent),
+    )
 
 
 # What the wiki-writing phase of a personal run takes off the wall before the digest
@@ -871,7 +875,10 @@ async def _personal_price_of(agent: dict) -> _PersonalPrice | None:
         wall=wall,
         priced_share=available,
         grant=scoped_curation_service.input_budget(
-            available, rate, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS
+            available,
+            rate,
+            floor_chars=PERSONAL_MINIMUM_GROUP_CHARS,
+            max_chars=scoped_curation_service.max_pass_input_chars(agent),
         ),
     )
 

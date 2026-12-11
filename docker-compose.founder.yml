@@ -84,21 +84,33 @@
 services:
   backend:
     image: stash-backend:main-8ab8807a-pi
+    environment:
+      CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   worker:
     image: stash-backend:main-8ab8807a-pi
+    environment:
+      CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   heavy-worker:
     image: stash-backend:main-8ab8807a-pi
+    environment:
+      CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   sync-worker:
     image: stash-backend:main-8ab8807a-pi
+    environment:
+      CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   viz-worker:
     image: stash-backend:main-8ab8807a-pi
+    environment:
+      CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   beat:
     image: stash-backend:main-8ab8807a-pi
+    environment:
+      CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   frontend:
     image: stash-frontend:main-8ab8807a

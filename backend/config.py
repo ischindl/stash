@@ -465,6 +465,14 @@ class Settings:
     # rate implies. Fan-out is what turns that into days, not hours; a finer
     # granularity buys more parts to run at once and more report pages to compose.
     CURATOR_DRAIN_PART_HOURS: int = int(os.getenv("CURATOR_DRAIN_PART_HOURS", "24"))
+    # The most characters one curator pass may be handed, however cheap its measured
+    # rate is. Sizing arithmetic, measured (docs/curator-drain-measurement-2026-12-09.md):
+    # at the founder box's worst local:internal rate 0.044 s/char a 1410 s wall affords
+    # (1410 - 30) / 0.044 = 31,363 characters; at the 2026-12-09 measured price 0.0320 it
+    # affords 43,125. So 8192 is the binding term, not the wall: 5.3x headroom. Per-lane
+    # overrides live on agents.max_pass_input_chars; this setting is the deployment-wide
+    # value that rows with no override of their own resolve to.
+    CURATOR_MAX_PASS_INPUT_CHARS: int = int(os.getenv("CURATOR_MAX_PASS_INPUT_CHARS", "8192"))
 
 
 settings = Settings()

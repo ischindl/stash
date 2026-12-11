@@ -45,7 +45,7 @@ _COLUMNS = (
     "telegram_bound, last_run_at, last_run_error, last_run_outcome, curated_through, "
     "curated_through_event_id, drain_through, drain_cursor, "
     "curator_wiki, curator_folder_id, model_id, credential_id, digest_provider, digest_model_id, "
-    "turn_timeout_seconds, "
+    "turn_timeout_seconds, max_pass_input_chars, "
     "month_run_count, month_run_anchor, curation_cursor, created_at"
 )
 

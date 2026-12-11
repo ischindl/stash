@@ -1082,7 +1082,7 @@ def test_a_wall_at_the_cheapest_pass_is_refused_naming_the_bound():
     gate = curation.minimum_wall_seconds(rate)
     reserve = agent_service.RUN_COMMIT_RESERVE_SECONDS
     with pytest.raises(ValueError, match="cannot buy the cheapest pass") as refused:
-        curation.input_budget(bound, rate)
+        curation.input_budget(bound, rate, max_chars=8192)
     message = str(refused.value)
     assert f"{bound:.1f} wall-seconds" in message
     assert f"{rate:.5f}s per character" in message
@@ -1134,7 +1134,7 @@ def test_every_granted_wall_affords_the_slice_it_grants():
     )
     for wall in walls:
         try:
-            granted = curation.input_budget(wall, rate)
+            granted = curation.input_budget(wall, rate, max_chars=8192)
         except ValueError:
             assert wall < gate, f"wall {wall}s refused although the gate is {gate:.1f}s"
             continue
@@ -1155,17 +1155,13 @@ def test_every_granted_wall_affords_the_slice_it_grants():
     print(f"witness walls at {rate} s per character / commit reserve R={reserve}s")
     for wall in witnesses:
         try:
-            granted = curation.input_budget(wall, rate)
+            granted = curation.input_budget(wall, rate, max_chars=8192)
         except ValueError:
             print(f"  wall {wall:4d}  REFUSED - buys neither the cheapest pass nor a commit")
             continue
         cost = granted * rate
         headroom = wall - cost
-        deciding = (
-            "floor"
-            if granted == minimum
-            else ("ceiling" if granted == curation.MAX_PASS_INPUT_CHARS else "rate")
-        )
+        deciding = "floor" if granted == minimum else ("ceiling" if granted == 8192 else "rate")
         print(
             f"  wall {wall:4d}  grant={granted:5d} ({deciding:5s})  cost={cost:7.1f}  "
             f"headroom={headroom:6.1f}"
@@ -1253,7 +1249,7 @@ def test_the_granted_budget_fits_the_wall_measured_in_the_sample_its_own_rate():
     from backend.services import agent_service
 
     rate = curation.curator_calibration.seed_for("anthropic:external")
-    granted = curation.input_budget(570, rate)
+    granted = curation.input_budget(570, rate, max_chars=8192)
     assert granted * MEASURED_SECONDS_PER_CHARACTER <= 570
     priced = granted * rate
     assert priced <= 570 - agent_service.RUN_COMMIT_RESERVE_SECONDS, (
@@ -1306,6 +1302,7 @@ async def test_the_run_hands_the_loader_its_wall_sized_slice_not_its_ceiling(
     expected = curation.input_budget(
         agent_service.run_wall_seconds(agent),
         curation.curator_calibration.seed_for(key),
+        max_chars=curation.max_pass_input_chars(agent),
     )
     assert all(chars == expected for chars in calls), (
         f"the loader was handed {sorted(set(calls))}; the wall sizes {expected}"
@@ -2032,7 +2029,7 @@ async def test_cursor_is_committed_only_after_all_scopes_succeed(
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "X" * 10000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     agent = await agent_service.get_or_create_curator(dataset.owner, wiki="external")
     await pool.execute("UPDATE agents SET curated_through=NULL WHERE id=$1", UUID(agent["id"]))
     seen = []
@@ -2109,7 +2106,7 @@ async def test_a_ceiling_cut_keeps_its_completed_passes_and_the_next_run_resumes
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "X" * 10000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     # The loop seeds its pre-pass check with the shipped turn price; a 1 s wall needs
     # that seed moved with it (the budget itself never runs - the lambda answers).
     monkeypatch.setattr(curation.curator_calibration, "price", _priced(0.015625 / 1024))
@@ -2202,7 +2199,7 @@ async def test_a_run_stops_before_a_pass_it_cannot_finish_inside_its_wall(
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "V" * 20000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     # The loop's seed must stay far below the 0.25 s pass this test measures, so the
     # declined pass stays a measured one and never the seed.
     monkeypatch.setattr(curation.curator_calibration, "price", _priced(0.015625 / 1024))
@@ -2269,7 +2266,7 @@ async def test_one_run_drains_a_document_larger_than_its_budget_in_committed_pas
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "Z" * 6000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     checkpoints: list[tuple[datetime, dict]] = []
     real_checkpoint = curation._checkpoint_pass
 
@@ -2358,7 +2355,7 @@ async def test_a_scoped_run_whose_position_moved_underneath_it_refuses_the_pass(
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "Z" * 6000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     agent = await agent_service.get_or_create_curator(dataset.owner, wiki="external")
     await pool.execute("UPDATE agents SET curated_through=NULL WHERE id=$1", UUID(agent["id"]))
     agent = await agent_service.get_agent_by_id(UUID(agent["id"]))
@@ -2418,7 +2415,7 @@ async def test_a_pass_that_owed_input_and_moved_nothing_fails_instead_of_re_read
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "Z" * 6000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     real_load = scoped_curation_inputs.load_batch
     handed_back: list = []
     loads = 0
@@ -2467,7 +2464,7 @@ async def test_a_ceiling_cut_hands_its_unfinished_backlog_to_the_next_catchup_pa
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "X" * 10000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     # The loop seeds its pre-pass check with the shipped turn price; a 1 s wall needs
     # that seed moved with it (the budget itself never runs - the lambda answers).
     monkeypatch.setattr(curation.curator_calibration, "price", _priced(0.015625 / 1024))
@@ -2530,7 +2527,7 @@ async def test_a_ceiling_cut_that_completed_no_pass_starts_no_chain(
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "X" * 10000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     # The loop seeds its pre-pass check with the shipped turn price; a 1 s wall needs
     # that seed moved with it (the budget itself never runs - the lambda answers).
     monkeypatch.setattr(curation.curator_calibration, "price", _priced(0.015625 / 1024))
@@ -2583,7 +2580,7 @@ async def test_a_full_history_scoped_backfill_reads_from_before_its_watermark(
     from backend.services import agent_service, sprite_agent_service
     from backend.tasks import agent_schedules
 
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     agent = await agent_service.get_or_create_curator(dataset.owner, wiki="external")
     await pool.execute("UPDATE agents SET curated_through=NULL WHERE id=$1", UUID(agent["id"]))
     read: list[str] = []
@@ -2802,7 +2799,7 @@ async def test_two_history_drain_dispatches_resume_one_position_rather_than_rere
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "Q" * 6000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     # The loop seeds its pre-pass check with the shipped turn price; a 1 s wall needs
     # that seed moved with it (the budget itself never runs - the lambda answers).
     monkeypatch.setattr(curation.curator_calibration, "price", _priced(0.015625 / 1024))
@@ -2901,7 +2898,7 @@ async def test_every_committed_pass_of_a_drain_moves_the_drain_position_and_no_m
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "Z" * 6000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     agent = await agent_service.get_or_create_curator(dataset.owner, wiki="external")
     # A drain already in flight, standing where the watermark stands: everything the feed
     # holds sits ahead of it, so this run finishes the drain and its hand-off has somewhere
@@ -3089,7 +3086,7 @@ async def test_a_pass_that_died_before_its_first_turn_files_no_bound_even_after_
     await pool.execute(
         "UPDATE files SET extracted_text=$2 WHERE id=$1", dataset.private_file, "X" * 10000
     )
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     # The loop seeds its pre-pass check with the priced rate; kept far below what one of
     # these passes costs, so the declined pass is never the seed.
     monkeypatch.setattr(curation.curator_calibration, "price", _priced(0.015625 / 1024))
@@ -3185,7 +3182,7 @@ async def test_a_pass_cut_after_its_turns_were_spent_files_its_wall_over_the_gra
 
     from backend.services import agent_service, sprite_agent_service
 
-    monkeypatch.setattr(curation, "input_budget", lambda wall, rate: 2048)
+    monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: 2048)
     requests: list[int] = []
 
     async def answer_once_then_go_away(**kwargs):

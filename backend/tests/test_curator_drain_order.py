@@ -850,7 +850,7 @@ class _RunStub:
 
         monkeypatch.setattr(curation, "require_route", route)
         monkeypatch.setattr(curation, "run_scope", turn)
-        monkeypatch.setattr(curation, "input_budget", lambda wall, rate: budget)
+        monkeypatch.setattr(curation, "input_budget", lambda wall, rate, max_chars: budget)
         monkeypatch.setattr(scoped_curation_inputs, "load_batch", load)
         return self
 

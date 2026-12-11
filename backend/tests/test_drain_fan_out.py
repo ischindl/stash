@@ -417,7 +417,9 @@ async def test_two_slots_standing_at_one_seam_are_one_wall_not_two(client: Async
     calibration = scoped_curation_service.curator_calibration
     rate, _source = await calibration.price(await calibration.key_from_configuration(row))
     assert budget == scoped_curation_service.input_budget(
-        agent_service.run_wall_seconds(row), rate
+        agent_service.run_wall_seconds(row),
+        rate,
+        max_chars=scoped_curation_service.max_pass_input_chars(row),
     ), "the seam was answered by something other than the row's own wall"
     # An instant between seams still answers nothing this drain is not.
     assert (

@@ -2060,7 +2060,9 @@ async def test_only_a_reader_at_the_drains_own_position_is_sized_by_that_drain(c
     calibration = scoped_curation_service.curator_calibration
     rate, _source = await calibration.price(await calibration.key_from_configuration(row))
     assert budget == scoped_curation_service.input_budget(
-        agent_service.run_wall_seconds(row), rate
+        agent_service.run_wall_seconds(row),
+        rate,
+        max_chars=scoped_curation_service.max_pass_input_chars(row),
     ), "the feed was sized by something other than the wall this run will be wrapped in"
     # The same instant on the other wiki, and an instant one second off, are both readers
     # this drain is not.
@@ -2096,14 +2098,18 @@ async def test_only_a_reader_at_the_drains_own_position_is_sized_by_that_drain(c
         await calibration.key_from_configuration(folder_row)
     )
     assert sized == scoped_curation_service.input_budget(
-        agent_service.run_wall_seconds(folder_row), folder_rate
+        agent_service.run_wall_seconds(folder_row),
+        folder_rate,
+        max_chars=scoped_curation_service.max_pass_input_chars(folder_row),
     ), "the folder's feed was not sized by its own curator's wall"
     re_read_row = await agent_service.get_agent_by_id(UUID(folder_curator["id"]))
     re_read_rate, _re_read_source = await calibration.price(
         await calibration.key_from_configuration(re_read_row)
     )
     assert sized == scoped_curation_service.input_budget(
-        agent_service.run_wall_seconds(re_read_row), re_read_rate
+        agent_service.run_wall_seconds(re_read_row),
+        re_read_rate,
+        max_chars=scoped_curation_service.max_pass_input_chars(re_read_row),
     )
 
 

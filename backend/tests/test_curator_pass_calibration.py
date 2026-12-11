@@ -155,7 +155,7 @@ def test_the_founder_wall_buys_four_thousand_five_hundred_characters():
     unread documents drained per pass for five days.
     """
     rate = curator_calibration.seed_for("local:internal")
-    assert curation.input_budget(570, rate) == 4_500
+    assert curation.input_budget(570, rate, max_chars=8192) == 4_500
 
 
 def test_a_cheap_measured_route_cannot_grant_an_unbounded_pass():
@@ -163,28 +163,28 @@ def test_a_cheap_measured_route_cannot_grant_an_unbounded_pass():
     a fixed cost of model turns, so a bigger grant measures a cheaper character, which
     grants more. A declared ceiling is the rung that stops the ladder.
     """
-    bounded = curation.input_budget(570, 0.0367)
-    assert bounded == curation.MAX_PASS_INPUT_CHARS
+    bounded = curation.input_budget(570, 0.0367, max_chars=8192)
+    assert bounded == 8192
     assert bounded * 0.0367 <= 570
-    assert curation.input_budget(570, 0.0001) == curation.MAX_PASS_INPUT_CHARS
+    assert curation.input_budget(570, 0.0001, max_chars=8192) == 8192
     # A wall that cannot buy the ceiling is still granted by the wall, not by the cap.
-    assert curation.input_budget(570, 0.12) < curation.MAX_PASS_INPUT_CHARS
+    assert curation.input_budget(570, 0.12, max_chars=8192) < 8192
 
 
 def test_a_clamped_grant_names_the_ceiling_that_bound_it(caplog):
     """A grant the ceiling stopped says so, because the wall did not.
 
-    Below `MAX_PASS_INPUT_CHARS` the wall is what bounds a grant and the number speaks for
-    itself. Above it, the grant is the constant and the wall is a lie about affordability:
+    Below the clamp the wall is what bounds a grant and the number speaks for
+    itself. Above it, the grant is the clamp and the wall is a lie about affordability:
     an operator reading `would buy 9 743` off a `handed 8 192` needs to know which of the
     two bound the pass, and a silent `min()` prints neither.
     """
     import logging
 
     with caplog.at_level(logging.INFO, logger="backend.services.scoped_curation_service"):
-        granted = curation.input_budget(600, 0.0585, floor_chars=384)
+        granted = curation.input_budget(600, 0.0585, floor_chars=384, max_chars=8192)
 
-    assert granted == curation.MAX_PASS_INPUT_CHARS
+    assert granted == 8192
     clamp_lines = [r for r in caplog.records if "curator grant clamped" in r.getMessage()]
     assert len(clamp_lines) == 1, "the clamp speaks exactly once per pass it clamps"
     message = clamp_lines[0].getMessage()
@@ -197,7 +197,7 @@ def test_a_clamped_grant_names_the_ceiling_that_bound_it(caplog):
     # if an unclamped pass prints none.
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="backend.services.scoped_curation_service"):
-        curation.input_budget(600, 0.12, floor_chars=384)
+        curation.input_budget(600, 0.12, floor_chars=384, max_chars=8192)
     assert not [r for r in caplog.records if "curator grant clamped" in r.getMessage()]
 
 
@@ -225,19 +225,19 @@ def test_the_founders_honest_rates_buy_their_own_grant_ladder():
         0.0585: 8_192,  # id 50, clamped from the 9 743 this wall would otherwise buy
     }
     for rate, expected in honest.items():
-        assert priced(wall, rate, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS) == expected, (
-            f"the founder's own {rate}s per character must buy {expected} characters"
-        )
+        assert (
+            priced(wall, rate, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS, max_chars=8192) == expected
+        ), f"the founder's own {rate}s per character must buy {expected} characters"
 
     # The poisoned rate this card removes from the window, and the seed that replaces it
     # for exactly one pass: both are dearer than the honest band, and the ladder shows it.
-    assert priced(wall, 0.2086, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS) == 2_732
-    assert priced(wall, 0.12, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS) == 4_750
+    assert priced(wall, 0.2086, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS, max_chars=8192) == 2_732
+    assert priced(wall, 0.12, floor_chars=PERSONAL_MINIMUM_GROUP_CHARS, max_chars=8192) == 4_750
 
 
 def test_a_wall_that_cannot_pay_for_a_commit_refuses_naming_the_rate():
     with pytest.raises(ValueError, match="cannot buy the cheapest pass") as refused:
-        curation.input_budget(100, 0.12)
+        curation.input_budget(100, 0.12, max_chars=8192)
     message = str(refused.value)
     assert "0.12000s per character" in message
     assert "1024 characters" in message
@@ -300,7 +300,7 @@ async def test_a_cut_pass_records_a_bound_that_shrinks_the_next_grant(pool):
     """
     key = "local:internal"
     rate = curator_calibration.seed_for(key)
-    granted = curation.input_budget(570, rate)
+    granted = curation.input_budget(570, rate, max_chars=8192)
     assert granted == 4_500
 
     await curator_calibration.observe(key, characters=granted, seconds=570.0)
@@ -308,7 +308,43 @@ async def test_a_cut_pass_records_a_bound_that_shrinks_the_next_grant(pool):
     corrected, source = await curator_calibration.price(key)
     assert source == "measured"
     assert corrected == pytest.approx(570 / 4_500)
-    assert curation.input_budget(570, corrected) < granted
+    assert curation.input_budget(570, corrected, max_chars=8192) < granted
+
+
+def test_the_resolver_reads_the_row_then_the_deployment_setting(monkeypatch):
+    """The row's own clamp wins; a NULL row is the deployment's declared setting, read
+    at call time.
+
+    The same three claims `turn_ceiling_seconds` earns: an override binds, a NULL row
+    answers the setting, and monkeypatching the setting moves the NULL row's answer --
+    which is only true because the setting is read at call time, not aliased at import.
+    """
+    assert curation.max_pass_input_chars({"max_pass_input_chars": 32768}) == 32768
+    assert curation.max_pass_input_chars({"max_pass_input_chars": None}) == (
+        settings.CURATOR_MAX_PASS_INPUT_CHARS
+    )
+    monkeypatch.setattr(settings, "CURATOR_MAX_PASS_INPUT_CHARS", 4096)
+    assert curation.max_pass_input_chars({"max_pass_input_chars": None}) == 4096
+    # The override ignores the retuned deployment number: one row, one ceiling.
+    assert curation.max_pass_input_chars({"max_pass_input_chars": 32768}) == 32768
+
+
+def test_the_per_lane_clamp_binds_where_the_wall_does_not():
+    """The A/B's whole claim in arithmetic: rozvrh's 1410 s wall at the 2026-12-09
+    measured 0.0320 s/char affords 43,125 characters, so the clamp is the binding term
+    -- and a lane granted 32,768 is granted 32,768, not 8,192.
+    """
+    wall, rate = 1410, 0.0320
+    assert curation.input_budget(wall, rate, max_chars=8192) == 8192
+    assert curation.input_budget(wall, rate, max_chars=32768) == 32768
+
+
+def test_input_budget_without_a_resolved_clamp_is_a_type_error():
+    """`max_chars` has no default: a caller that has not resolved the clamp fails loudly
+    instead of silently shipping the old constant.
+    """
+    with pytest.raises(TypeError):
+        curation.input_budget(570, 0.12)
 
 
 @pytest.mark.asyncio

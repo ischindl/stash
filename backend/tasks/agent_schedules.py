@@ -350,9 +350,11 @@ async def _sample_personal_pass(
     The two directions differ too. A committed pass's rate is what a character cost it, and
     a cut pass's rate is a price of the READ: a digest that got through less than it was
     handed files fewer seconds per granted character than the truth, so a lane whose passes
-    all get cut sees its grant rise until `MAX_PASS_INPUT_CHARS` clamps it at 8 192 and stop
-    there. That clamp is the whole bound on the rise, and a cheaper rate only ever clears
-    `personal_budget_of`'s minimum-group refusal, never trips it. What the rise does NOT do
+    all get cut sees its grant rise until its clamp stops it and never rises past it:
+    `CURATOR_MAX_PASS_INPUT_CHARS` at the deployment default, or the row's own
+    `max_pass_input_chars` when it carries one. That clamp is the whole bound on the rise,
+    and a cheaper rate only ever clears `personal_budget_of`'s minimum-group refusal,
+    never trips it. What the rise does NOT do
     is shorten the writer: the wall still cuts a lane whose writer cannot finish inside it.
 
     The key is `key_from_configuration(agent)` — the key the grant itself was priced at,

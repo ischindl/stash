@@ -47,18 +47,6 @@ _MAX_CONCURRENT_SCOPES = 4
 # founder lane carrying 1,455 characters a pass behind 4,669,736 unread documents. Each
 # seed's own provenance now travels with the seed.
 
-# The most characters one pass may be handed however cheap its measured rate turns out
-# to be. The grant feeds the price it was priced by: a sample is `pass_seconds /
-# characters`, and every pass pays 4.7-13.9 s of model turn as fixed cost, so a bigger
-# grant measures a cheaper character, which grants more, until a pass dies mid-flight
-# and its bound is the only thing that came back. Against a fixed shipped pair that
-# ladder cannot run; against a learned rate it is the design, so the ladder needs a rung
-# to stop on. 8,192 characters is what the founder's 570 s wall affords at
-# 0.0659 s per character, roughly twice what its 0.12 seed grants: a route faster than
-# that is bounded by this number rather than by its own speed, and one pass stays a
-# unit a wall-cut can lose.
-MAX_PASS_INPUT_CHARS = 8192
-
 
 def _smallest_pass_seconds(seconds_per_character: float, floor_chars: int | None = None) -> float:
     """The wall-seconds of the cheapest slice `input_budget` would ever hand out.
@@ -94,8 +82,26 @@ def minimum_wall_seconds(seconds_per_character: float, floor_chars: int | None =
     )
 
 
+def max_pass_input_chars(agent: dict) -> int:
+    """The clamp this agent's passes are granted against: its own ceiling when the row
+    carries one, the deployment's declared setting when it does not.
+
+    This is the only place a clamp becomes a number. The setting is read at call time,
+    not aliased at import, so one retuned number -- by env or by a test's monkeypatch --
+    reaches every reader of the clamp. A NULL row is the declared deployment default,
+    stated once here; no caller supplies its own fallback."""
+    clamp = agent["max_pass_input_chars"]
+    if clamp is None:
+        return settings.CURATOR_MAX_PASS_INPUT_CHARS
+    return clamp
+
+
 def input_budget(
-    wall_seconds: int | float, seconds_per_character: float, *, floor_chars: int | None = None
+    wall_seconds: int | float,
+    seconds_per_character: float,
+    *,
+    max_chars: int,
+    floor_chars: int | None = None,
 ) -> int:
     """How many input characters one pass of a curator may be handed, from its run wall.
 
@@ -108,7 +114,9 @@ def input_budget(
     and the wall wraps the whole run, so one pass has to fit inside it.
 
     The invariant, for every wall this answers: `grant x rate <= wall - R`, where
-    `R = agent_service.RUN_COMMIT_RESERVE_SECONDS`, and `grant <= MAX_PASS_INPUT_CHARS`.
+    `R = agent_service.RUN_COMMIT_RESERVE_SECONDS`, and `grant <= max_chars`.
+    `max_chars` is REQUIRED, resolved by `max_pass_input_chars` from the agent row: a
+    caller that has not resolved the clamp is a TypeError, not a silent 8192.
     When that second bound is the one that binds, the clamp says so on one INFO line naming
     both numbers, because a grant that reads as the wall's own affordance is a grant whose
     ceiling nobody can see.
@@ -140,21 +148,21 @@ def input_budget(
             f"reach {gate:.1f}s to pay for both, so raise the curator's run ceiling"
         )
     grant = int((wall_seconds - reserve) / seconds_per_character)
-    if grant > MAX_PASS_INPUT_CHARS:
+    if grant > max_chars:
         # Named out loud, because the number an operator reads off this line is the one
         # that stopped the grant: below the ceiling the wall binds, and above it nothing
-        # but this constant does. Silent, the two look like the same arithmetic.
+        # but this ceiling does. Silent, the two look like the same arithmetic.
         logger.info(
             "curator grant clamped: the ceiling bound this pass, not its wall: wall=%ss at "
-            "the priced %ss per character would buy %s characters, above the "
-            "MAX_PASS_INPUT_CHARS ceiling of %s, so the pass is handed %s",
+            "the priced %ss per character would buy %s characters, above the ceiling of "
+            "%s, so the pass is handed %s",
             wall_seconds,
             seconds_per_character,
             grant,
-            MAX_PASS_INPUT_CHARS,
-            MAX_PASS_INPUT_CHARS,
+            max_chars,
+            max_chars,
         )
-    return max(min(grant, MAX_PASS_INPUT_CHARS), minimum)
+    return max(min(grant, max_chars), minimum)
 
 
 # Re-ingesting retrievals feeds historical cross-user copies back into the
@@ -1513,7 +1521,20 @@ async def run(
     # different law than the one `input_budget` states and is pinned against.
     key = curator_calibration.key_for(route, agent)
     rate, price_source = await curator_calibration.price(key)
-    budget = input_budget(loop_wall, rate)
+    budget = input_budget(loop_wall, rate, max_chars=max_pass_input_chars(agent))
+    # Lane attribution for the per-lane clamp: the clamp line inside `input_budget` cannot
+    # name a lane (that function is called on per-page feed-read paths where an agent-shaped
+    # argument would not belong), so the run names its own grant here -- the per-lane
+    # evidence a measurement window reads, which the route-level `curator_pass_samples`
+    # cannot provide because one calibration key mixes several lanes.
+    logger.info(
+        "curator scoped run: agent=%s (%s) granted %s characters for this run at the "
+        "priced %ss per character",
+        agent["id"],
+        agent["name"],
+        budget,
+        rate,
+    )
     internal = agent["curator_wiki"] == "internal"
     # One boundary for the whole run: input that arrives while this run works waits for
     # the next scheduled run, exactly as it did when a run was one pass.
