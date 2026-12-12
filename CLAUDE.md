@@ -79,7 +79,12 @@ TREE="${TRUNK_TREE:?the checkout you intend to land from or measure in}"
 git rev-parse --verify refs/heads/main  # must print a SHA
 git -C "$TREE" rev-parse --abbrev-ref HEAD  # must print main
 git -C "$TREE" rev-list --left-right --count refs/heads/main...HEAD  # must print two tab-separated zeros
+git -C "$TREE" status --porcelain  # must print NOTHING; any line is a STOP
+test -z "$(git -C "$TREE" status --porcelain)"  # failing exit code for a set -e runner
 ```
+
+The block tests the listing rather than `write-tree` on purpose: unstaged and untracked drift
+leaves `write-tree` equal to `HEAD^{tree}`, so an empty listing is what carries cleanliness.
 
 The second predicate is the load-bearing one. A checkout that is not on `main` is a mirror of
 trunk, not a source of truth about it, and the count line prints two zeros even for a detached
