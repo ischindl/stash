@@ -172,6 +172,7 @@ async def test_local_endpoint_with_key_runs_pi(monkeypatch):
                     "base_url": "http://tunnel.example/v1",
                     "model": "llama3.1:8b",
                     "api_key": "my-secret-key",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -246,6 +247,7 @@ async def test_the_window_an_endpoint_states_becomes_the_pair_its_turn_carries(
                     "model": "qwen2:7b",
                     "api_key": None,
                     "thinking": "off",
+                    "thinking_format": "none",
                     "context_window": declared_window,
                 }
             ),
@@ -351,6 +353,7 @@ async def test_local_override_written_verbatim(monkeypatch):
                     "base_url": "http://tunnel.example/v1",
                     "model": "llama3.1:8b",
                     "api_key": "my-secret-key",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -388,6 +391,7 @@ async def test_local_override_keyless_no_key_env(monkeypatch):
                 {
                     "base_url": "http://host:11434/v1",
                     "model": "qwen2:7b",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -423,6 +427,7 @@ async def test_the_stored_key_refuses_a_models_json_that_names_another_box(monke
                     "base_url": "http://box-one:11434/v1",
                     "model": "llama3.1:8b",
                     "api_key": "sk-box",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -487,6 +492,7 @@ def test_the_origin_rule_is_case_insensitive_and_port_exact(stored, declared, al
     doc = {
         "base_url": stored,
         "model": "m",
+        "thinking_format": "none",
         "context_window": WINDOW,
         "api_key": "sk-box",
         "thinking": "off",
@@ -509,6 +515,7 @@ def test_a_missing_declaration_refuses_naming_the_provider_and_the_endpoint():
     doc = {
         "base_url": "http://box:11434/v1",
         "model": "m",
+        "thinking_format": "none",
         "context_window": WINDOW,
         "api_key": "sk-box",
         "thinking": "off",
@@ -537,6 +544,7 @@ def test_an_unparseable_credential_address_refuses_the_export():
                 "base_url": "my-host:11434/v1",
                 "model": "qwen2:7b",
                 "api_key": "sk-box",
+                "thinking_format": "none",
                 "context_window": WINDOW,
                 "thinking": "off",
             }
@@ -565,6 +573,7 @@ async def test_local_endpoint_keyless_has_no_key_env(monkeypatch):
                 {
                     "base_url": "http://host:11434/v1",
                     "model": "qwen2:7b",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -609,6 +618,7 @@ async def test_prefer_local_with_local_credential_runs_pi(monkeypatch):
                 {
                     "base_url": "http://x/v1",
                     "model": "m",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -669,6 +679,7 @@ async def test_local_mode_local_credential_runs_pi(monkeypatch):
                 {
                     "base_url": "http://127.0.0.1:11434/v1",
                     "model": "llama3.1:8b",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -701,6 +712,7 @@ async def test_local_mode_override_writes_verbatim_to_box_home(monkeypatch):
                 {
                     "base_url": "http://127.0.0.1:11434/v1",
                     "model": "llama3.1:8b",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -727,6 +739,7 @@ async def test_local_mode_prefer_local_with_credential_runs_pi(monkeypatch):
                 {
                     "base_url": "http://x/v1",
                     "model": "m",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -753,6 +766,7 @@ async def test_local_mode_other_pin_keeps_machine_login(monkeypatch):
                 {
                     "base_url": "http://x/v1",
                     "model": "m",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -784,6 +798,7 @@ async def test_local_credential_returns_the_stored_doc(monkeypatch):
                     "base_url": "http://x/v1",
                     "model": "m",
                     "api_key": "sk-local",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -795,6 +810,7 @@ async def test_local_credential_returns_the_stored_doc(monkeypatch):
         "base_url": "http://x/v1",
         "model": "m",
         "api_key": "sk-local",
+        "thinking_format": "none",
         "context_window": WINDOW,
         "thinking": "off",
         "credential_id": str(row_id),
@@ -861,6 +877,7 @@ async def test_a_chosen_level_reaches_pi_as_a_level_and_a_bounded_budget(monkeyp
                     "base_url": "http://host:11434/v1",
                     "model": "qwen2:7b",
                     "api_key": "sk-local",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "low",
                 }
@@ -880,16 +897,22 @@ async def test_a_chosen_level_reaches_pi_as_a_level_and_a_bounded_budget(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_off_leaves_argv_and_provider_file_exactly_as_they_were(monkeypatch):
-    """`off` is not a new behaviour to verify, it is the OLD one, and it is the level
-    every box the founder already connected was given. So the assertion is equality
-    with the literal shapes this card inherited — the exact argv tail and the exact
-    provider keys — not merely 'no budget field'.
+async def test_off_leaves_the_provider_file_exactly_as_it_was_for_a_none_box(monkeypatch):
+    """`off` on a box whose owner stated no format is not a new behaviour to verify, it
+    is the OLD one, and it is the level every box the founder already connected was given.
+    So the provider-file assertion is equality with the literal shapes this card inherited
+    — the exact provider keys — not merely 'no budget field'.
 
-    It holds for a reason worth naming: pi's own default is `medium`, so a flag that
-    named nothing would start a thinking phase nobody asked for. That is also why the
-    level is not smuggled into the model shorthand: pi parses the LAST colon of
-    `provider/id:level`, and a vLLM model id may itself contain one.
+    The argv half of the old promise did NOT survive STAS-551's measurement: pi's own
+    default is `medium`, and a turn that names no level was captured sending
+    `enable_thinking: true` for a model that declares reasoning — silence is not "no
+    thinking", it is the box's template deciding. `--thinking off` is what puts
+    `enable_thinking: false` on the wire, so the level is named at every level, `off`
+    included. For a box that declares no reasoning the named `off` is wire-neutral: the
+    file below carries no thinking key for pi to act on.
+
+    That is also why the level is not smuggled into the model shorthand: pi parses the
+    LAST colon of `provider/id:level`, and a vLLM model id may itself contain one.
     """
 
     async def cred(_uid, _provider=None):
@@ -901,6 +924,7 @@ async def test_off_leaves_argv_and_provider_file_exactly_as_they_were(monkeypatc
                     "base_url": "http://host:11434/v1",
                     "model": "qwen2:7b",
                     "api_key": "sk-local",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "off",
                 }
@@ -911,7 +935,7 @@ async def test_off_leaves_argv_and_provider_file_exactly_as_they_were(monkeypatc
     auth = await agent_auth.resolve(uuid.uuid4())
     argv, doc = _turn_shape(auth)
 
-    assert "--thinking" not in argv
+    assert argv[argv.index("--thinking") + 1] == "off"
     assert not any("qwen2:7b:" in arg for arg in argv)  # no level hidden in the shorthand
     provider = doc["providers"]["local"]
     # Absent, not `false`: the file an `off` box gets is the file this card
@@ -925,6 +949,80 @@ async def test_off_leaves_argv_and_provider_file_exactly_as_they_were(monkeypatc
     assert "supportsThinkingTokenBudget" not in provider["compat"]
     assert "thinkingFormat" not in provider["compat"]
     assert provider["compat"] == {"supportsDeveloperRole": False, "supportsReasoningEffort": False}
+
+
+@pytest.mark.asyncio
+async def test_a_qwen_box_gets_the_stop_declaration_and_the_budget_stays_level_gated(
+    monkeypatch,
+):
+    """A box whose owner stated the qwen format carries the stop-thinking declaration in
+    its provider file at EVERY level, because the declaration says the box CAN be told
+    to stop — which is true whether the level asked is `off` or above it.
+
+    The spelling is pi's `qwen-chat-template`, not plain `qwen`: measured 2026-12-12
+    (STAS-551) off the wire against the founder's own vLLM box, the chat-template
+    shape is the one that zeroes reasoning (`chat_template_kwargs
+    {enable_thinking: false}` -> reasoning_tokens 0), while the top-level
+    `enable_thinking` shape pi's plain `qwen` spelling sends is ignored there.
+
+    What stays level-gated is the BUDGET: `supportsThinkingTokenBudget` is the key
+    that lets pi name a thinking budget for a level above `off`, and `off` asks for
+    no budget, so at `off` the budget key is absent exactly as it is on a none box.
+    """
+
+    async def cred(_uid, _provider=None):
+        return {
+            "provider": "local",
+            "kind": "endpoint",
+            "secret": json.dumps(
+                {
+                    "base_url": "http://host:8000/v1",
+                    "model": "qwen",
+                    "api_key": None,
+                    "thinking_format": "qwen",
+                    "context_window": WINDOW,
+                    "thinking": "off",
+                }
+            ),
+        }
+
+    monkeypatch.setattr(agent_auth, "_get_credential", cred)
+    auth = await agent_auth.resolve(uuid.uuid4())
+    argv, doc = _turn_shape(auth)
+
+    assert argv[argv.index("--thinking") + 1] == "off"
+    provider = doc["providers"]["local"]
+    assert provider["models"][0]["reasoning"] is True
+    assert provider["compat"]["thinkingFormat"] == "qwen-chat-template"
+    # The budget key is the level-gated half: absent at `off`.
+    assert "supportsThinkingTokenBudget" not in provider["compat"]
+
+    # Above `off` the same declaration rides, and the budget key joins it.
+    async def cred_low(_uid, _provider=None):
+        return {
+            "provider": "local",
+            "kind": "endpoint",
+            "secret": json.dumps(
+                {
+                    "base_url": "http://host:8000/v1",
+                    "model": "qwen",
+                    "api_key": None,
+                    "thinking_format": "qwen",
+                    "context_window": WINDOW,
+                    "thinking": "low",
+                }
+            ),
+        }
+
+    monkeypatch.setattr(agent_auth, "_get_credential", cred_low)
+    auth = await agent_auth.resolve(uuid.uuid4())
+    argv, doc = _turn_shape(auth)
+
+    assert argv[argv.index("--thinking") + 1] == "low"
+    provider = doc["providers"]["local"]
+    assert provider["models"][0]["reasoning"] is True
+    assert provider["compat"]["thinkingFormat"] == "qwen-chat-template"
+    assert provider["compat"]["supportsThinkingTokenBudget"] is True
 
 
 @pytest.mark.asyncio
@@ -961,6 +1059,40 @@ async def test_a_row_written_before_the_level_existed_refuses_the_turn_instead_o
 
 
 @pytest.mark.asyncio
+async def test_a_row_written_before_the_format_existed_refuses_the_turn_instead_of_guessing(
+    monkeypatch,
+):
+    """A stored doc with no `thinking_format` key is refused, not read as `none`.
+
+    The format is the owner's stated fact about how this box's off-switch is expressed
+    on the wire, and `none` is an assertion ("this box has no knob"), not an absence.
+    A row that predates the key means migration 0281 did not run, and guessing `none`
+    there would re-create the exact silence this card exists to end: a qwen box whose
+    owner DID state the format would render as a knob-less box, `off` would ship no
+    stop declaration, and the screen would show a control the wire never carries. The
+    message names the migration, the same way the level and window refusals do.
+    """
+
+    async def cred(_uid, _provider=None):
+        return {
+            "provider": "local",
+            "kind": "endpoint",
+            "secret": json.dumps(
+                {
+                    "base_url": "http://legacy:11434/v1",
+                    "model": "legacy:1b",
+                    "thinking": "off",
+                    "context_window": WINDOW,
+                }
+            ),
+        }
+
+    monkeypatch.setattr(agent_auth, "_get_credential", cred)
+    with pytest.raises(ValueError, match="missing thinking_format"):
+        await agent_auth.resolve(uuid.uuid4())
+
+
+@pytest.mark.asyncio
 async def test_a_level_paired_with_a_verbatim_override_is_refused_at_the_turn(monkeypatch):
     """The stored models.json wins over the level, so a box carrying both would show a
     level it never sends. The turn refuses rather than running the lie — the same rule
@@ -979,6 +1111,7 @@ async def test_a_level_paired_with_a_verbatim_override_is_refused_at_the_turn(mo
                     "base_url": "http://host:11434/v1",
                     "model": "qwen2:7b",
                     "api_key": "sk-local",
+                    "thinking_format": "none",
                     "context_window": WINDOW,
                     "thinking": "high",
                 }
@@ -988,6 +1121,73 @@ async def test_a_level_paired_with_a_verbatim_override_is_refused_at_the_turn(mo
     monkeypatch.setattr(agent_auth, "_get_credential", cred)
     with pytest.raises(ValueError, match="thinking level cannot be applied"):
         await agent_auth.resolve(uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_a_format_paired_with_a_verbatim_override_is_refused_at_the_turn(monkeypatch):
+    """The stored models.json wins over the format, so a box carrying both would show a
+    stop-thinking control it never sends. The format renders into the synthesized bytes
+    at EVERY level — `model.reasoning` plus the compat thinking-format key — so unlike
+    the level at `off` there is no pair worth tolerating, and the turn refuses rather
+    than running the lie. The same rule `model_override` follows, enforced where the two
+    are actually read together.
+    """
+
+    async def cred(_uid, provider=None):
+        return {
+            "provider": "local",
+            "kind": "endpoint",
+            "models_json": '{"providers": {"stash-local": {"baseUrl": "http://host:8000/v1"}}}',
+            "secret": json.dumps(
+                {
+                    "base_url": "http://host:8000/v1",
+                    "model": "qwen",
+                    "api_key": None,
+                    "thinking_format": "qwen",
+                    "context_window": WINDOW,
+                    "thinking": "off",
+                }
+            ),
+        }
+
+    monkeypatch.setattr(agent_auth, "_get_credential", cred)
+    with pytest.raises(ValueError, match="thinking format cannot be applied"):
+        await agent_auth.resolve(uuid.uuid4())
+
+
+@pytest.mark.parametrize(
+    ("thinking", "thinking_format", "expected"),
+    [
+        # The one pair that names a wire shape: qwen plus off, the intake's measurement.
+        ("off", "qwen", {"chat_template_kwargs": {"enable_thinking": False}}),
+        # Above `off` the pi lane's budget arithmetic is pi's to do; a second copy of
+        # those numbers here would be invented constants.
+        ("low", "qwen", {}),
+        ("high", "qwen", {}),
+        # A none box: the owner has said there is no knob, and merging anything would
+        # be this product claiming a control the owner denied.
+        ("off", "none", {}),
+        ("low", "none", {}),
+    ],
+    ids=["qwen-off", "qwen-low", "qwen-high", "none-off", "none-low"],
+)
+def test_provider_kwargs_is_the_curator_lanes_decision_for_one_doc(
+    thinking, thinking_format, expected
+):
+    """The fragment the curator lane merges is decided from the stored doc alone, and
+    only the qwen-plus-off pair names one. This is the service-side half of the two
+    renderers: the pi lane renders the same fact into the provider file, the curator
+    lane into the request body, and neither renderer invents a fact the doc does not
+    carry."""
+    doc = {
+        "base_url": "http://host:8000/v1",
+        "model": "qwen",
+        "api_key": None,
+        "thinking": thinking,
+        "thinking_format": thinking_format,
+        "context_window": WINDOW,
+    }
+    assert agent_auth.provider_kwargs_for(doc) == expected
 
 
 @pytest.mark.asyncio

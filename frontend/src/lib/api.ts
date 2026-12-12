@@ -2535,10 +2535,12 @@ export async function connectAgentKey(provider: string, apiKey: string): Promise
  *  field, so there is nothing to type. An unreachable box keeps its row with an
  *  empty `models` and the probe's own `probe_error`. The key never travels here.
  *
- *  `thinking` is the reasoning level stored for this box, and `thinking_levels`
- *  (on the status payload) is the set this deployment's harness accepts. Both come
- *  from the server on purpose: how much a box reasons is a property of the box, and
- *  a level the harness cannot name would only be refused at the next turn.
+ *  `thinking` is the reasoning level stored for this box, `thinking_format` is the
+ *  wire format its owner stated for how the box's off-switch is expressed, and
+ *  `thinking_levels` / `thinking_formats` (on the status payload) are the sets this
+ *  deployment accepts. All come from the server on purpose: how much a box reasons and
+ *  how its stop switch is worded are properties of the box, and a value the server
+ *  cannot name would only be refused at the next turn.
  *
  *  `context_window` is the same kind of fact about the box: how many tokens its
  *  server was configured for, stated by its owner when the row was added and stored
@@ -2550,6 +2552,7 @@ export type ModelEndpoint = {
   name: string;
   base_url: string;
   thinking: string;
+  thinking_format: string;
   context_window: number;
   models: string[];
   probe_error?: string;
@@ -2564,6 +2567,7 @@ export type LocalEndpointDoc = {
   model: string;
   api_key: string;
   thinking: string;
+  thinking_format: string;
   context_window: number;
   credential_id: string;
 };
@@ -2573,6 +2577,9 @@ export type ModelEndpointsStatus = {
   endpoints: ModelEndpoint[];
   local: LocalEndpointDoc | null;
   thinking_levels: string[];
+  /** The wire formats this deployment's validator accepts, reported the same way the
+   *  levels are: a format the server would refuse is one the browser must not offer. */
+  thinking_formats: string[];
   /** Which box answers for this account, or null while it has marked none and every
    *  lane falls back to the server's provider. */
   default_credential_id: string | null;
@@ -2608,10 +2615,14 @@ export type LocalProbeResult = {
   error_detail?: string;
 };
 
-/** Dial the box and report what it serves, touching nothing that is stored. */
+/** Dial the box and report what it serves, touching nothing that is stored. The
+ *  format is validated exactly as a connect validates it — the probe answers the same
+ *  doc the connect would store — but it never dials with it: the probe is a read of
+ *  the box, and the format is a fact about the box's wire knob, not a request field. */
 export async function probeLocalEndpoint(
   baseUrl: string,
   contextWindow: number,
+  thinkingFormat: string,
   apiKey?: string | null,
   model: typeof PROBE_ONLY_MODEL = PROBE_ONLY_MODEL,
 ): Promise<LocalProbeResult> {
@@ -2621,6 +2632,7 @@ export async function probeLocalEndpoint(
       base_url: baseUrl,
       model,
       context_window: contextWindow,
+      thinking_format: thinkingFormat,
       api_key: apiKey ?? null,
     }),
   });
@@ -2648,11 +2660,19 @@ export async function probeSavedEndpoint(credentialId: string): Promise<LocalPro
  *  `contextWindow` is required and carries no default here or on the route. It is the
  *  size the box's owner states for that one box, and a number guessed in a browser is
  *  a number nobody claimed. A window the server will not take comes back as its 400
+ *  detail, which is the server's own sentence about the field.
+ *
+ *  `thinkingFormat` is required for the same reason and is the same kind of fact: the
+ *  wire format the box's off-switch is expressed in, stated by its owner and never
+ *  detected. `none` is the owner's assertion that the box exposes no knob this product
+ *  can drive; `qwen` is the assertion that it takes `chat_template_kwargs
+ *  {enable_thinking: ...}`. A format the server will not take comes back as its 400
  *  detail, which is the server's own sentence about the field. */
 export async function connectLocalEndpoint(
   baseUrl: string,
   model: string,
   contextWindow: number,
+  thinkingFormat: string,
   apiKey?: string | null,
 ): Promise<{ id: string; connected: string[] }> {
   return apiFetch("/api/v1/me/agent-credentials", {
@@ -2662,6 +2682,7 @@ export async function connectLocalEndpoint(
       base_url: baseUrl,
       model,
       context_window: contextWindow,
+      thinking_format: thinkingFormat,
       api_key: apiKey ?? null,
     }),
   });
@@ -2703,6 +2724,23 @@ export async function setEndpointThinking(
   return apiFetch(`/api/v1/me/agent-credentials/endpoints/${credentialId}/thinking`, {
     method: "PUT",
     body: JSON.stringify({ thinking }),
+  });
+}
+
+/** Set one box's thinking format. The body carries the format and nothing else, for
+ *  the same reason the level control does: the server copies the address, model, key,
+ *  level and window out of the stored doc, so the control that says HOW a box is told
+ *  to stop cannot move which box is addressed. A format is not applied to an endpoint
+ *  whose models.json is stored verbatim — those bytes, not this format, are what the
+ *  next turn is rendered from — so the route answers 400 naming the override and
+ *  `apiFetch` surfaces the server's own words rather than a phantom success. */
+export async function setEndpointThinkingFormat(
+  credentialId: string,
+  thinkingFormat: string,
+): Promise<{ ok: boolean; thinking_format: string }> {
+  return apiFetch(`/api/v1/me/agent-credentials/endpoints/${credentialId}/thinking-format`, {
+    method: "PUT",
+    body: JSON.stringify({ thinking_format: thinkingFormat }),
   });
 }
 

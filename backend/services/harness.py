@@ -121,10 +121,13 @@ def build_argv(
 
     `thinking` is that endpoint's stored reasoning level (pi only) and it is
     required: pi's own default is `medium`, so a turn that named no level would
-    silently start a thinking phase nobody chose. `off` is the level that asks pi
-    for nothing and leaves the argv exactly as it was before levels existed — no
-    `--thinking` flag. An unknown level is refused here rather than left for pi to
-    reject mid-turn.
+    silently start a thinking phase nobody chose. The level is ALWAYS named on argv,
+    `off` included: measured 2026-12-12 (STAS-551) against the pinned pi 1.5.2 build,
+    a pi turn that names no level sends `enable_thinking: true` for a model that
+    declares reasoning — silence is not "no thinking", it is the box's template
+    deciding — while `--thinking off` is what puts `enable_thinking: false` on the
+    wire. For a box that declares no reasoning the named `off` is wire-neutral.
+    An unknown level is refused here rather than left for pi to reject mid-turn.
     """
     if harness is CLAUDE:
         # Claude always carries its deterministic id: --session-id creates it on
@@ -200,12 +203,13 @@ def build_argv(
                 f"pi requires a thinking level: {thinking!r} is not one of "
                 + ", ".join(model_provider.THINKING_LEVELS)
             )
-        if thinking != model_provider.THINKING_OFF:
-            # The level is named on the command line, never in the model id:
-            # an Ollama-style id is allowed to contain colons, and pi reads its
-            # provider config as JSON, so a suffix there would either become
-            # part of the model name or kill the file.
-            argv += ["--thinking", thinking]
+        # The level is always named, `off` included (STAS-551 measurement: pi's
+        # no-flag default with a declared reasoning capability is thinking ON, and
+        # `--thinking off` is what sends enable_thinking false). It rides on the
+        # command line, never in the model id: an Ollama-style id is allowed to
+        # contain colons, and pi reads its provider config as JSON, so a suffix there
+        # would either become part of the model name or kill the file.
+        argv += ["--thinking", thinking]
         if resume and session_key:
             argv += ["--session", session_key]
         return argv

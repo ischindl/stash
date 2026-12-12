@@ -174,8 +174,8 @@ def anthropic_route() -> Route:
     return _AnthropicRoute()
 
 
-def local_route(base_url: str, model: str, api_key: str | None) -> Route:
-    return _LocalRoute(base_url, model, api_key)
+def local_route(base_url: str, model: str, api_key: str | None, provider_kwargs: dict) -> Route:
+    return _LocalRoute(base_url, model, api_key, provider_kwargs)
 
 
 class _AnthropicRoute:
@@ -244,16 +244,37 @@ class _LocalRoute:
 
     The tokens are the operator's own, so a run here costs the platform the turn
     machinery and nothing it bills for: `costs_platform_tokens` is False.
+
+    `provider_kwargs` is the chat-completions body fragment `agent_auth.provider_kwargs_for`
+    decided for this box's stored doc, merged into every request body. This module does
+    not import agent_auth (the dependency runs the other way) and never names thinking
+    itself: it merges what it was handed. A fragment that names a core field is a bug at
+    the seam, refused here rather than silently overriding the request it would join.
     """
 
     costs_platform_tokens = False
     route_class = "local"
     turns_answered: int = 0
 
-    def __init__(self, base_url: str, model: str, api_key: str | None) -> None:
+    # The fields every request body already carries; a fragment naming one of them
+    # would overwrite the request's own answer to "which model, which messages, how
+    # much output", which is never what a thinking knob means to do.
+    _CORE_PAYLOAD_FIELDS = frozenset({"model", "messages", "max_tokens", "tools"})
+
+    def __init__(
+        self, base_url: str, model: str, api_key: str | None, provider_kwargs: dict
+    ) -> None:
         self.base_url = base_url
         self.model = model
         self.api_key = api_key
+        collision = self._CORE_PAYLOAD_FIELDS & set(provider_kwargs)
+        if collision:
+            raise ValueError(
+                f"provider_kwargs names core chat-completions field(s) {sorted(collision)}; "
+                "a fragment that overwrites the request's own model, messages, max_tokens "
+                "or tools is a bug, not a knob"
+            )
+        self.provider_kwargs = provider_kwargs
 
     @property
     def completions_url(self) -> str:
@@ -277,6 +298,7 @@ class _LocalRoute:
         }
         if tools:
             payload["tools"] = _chat_tools(tools)
+        payload.update(self.provider_kwargs)
         headers = {
             "Content-Type": "application/json",
             # A keyless box still gets a bearer: the dummy keeps this one

@@ -42,11 +42,21 @@ import os
 import subprocess
 import sys
 import uuid
+from importlib import import_module
 
 import asyncpg
 from cryptography.fernet import Fernet
 
-from backend.tests.migration_ids import down_revision_of_slug
+from backend.tests.migration_ids import down_revision_of_slug, module_for_slug
+
+# What `local_endpoint_thinking_format` stamps for a row whose own effective models.json
+# declared no thinking knob -- the state of every row seeded here, none of which carries an
+# override. Named through that migration's module: a literal would keep passing while the
+# migration writing it changed underneath.
+_FORMAT_BACKFILL_DEFAULT = getattr(
+    import_module(module_for_slug("local_endpoint_thinking_format")),
+    "BACKFILL_STAMPED_FORMAT",
+)
 
 _BASE_URL = os.environ.get(
     "TEST_DATABASE_URL",
@@ -273,17 +283,19 @@ async def test_fork_shape_converges_to_trunk_definitions():
             assert "box-fresh.lan" in by_name, (
                 f"the unnamed row was not named from its host: {sorted(by_name)}"
             )
-            # The kept row's secret was rewritten only by the two local-doc rewrites,
-            # 0272's `thinking` key and 0275's `context_window`; the number stamped is the
-            # synthesized-default history record, because this row has no models.json
-            # override of its own to be read. The key provider's bytes must not move at all
-            # (Fernet IV makes any re-encryption differ, so byte-identity proves no rewrite
-            # happened — and proves both rewrites are local-provider-scoped).
+            # The kept row's secret was rewritten only by the local-doc rewrites -- 0272's
+            # `thinking` key, 0275's `context_window` and 0281's `thinking_format`; the numbers
+            # stamped are the synthesized-default history record and the no-knob-declared stamp,
+            # because this row has no models.json override of its own to be read. The key
+            # provider's bytes must not move at all (Fernet IV makes any re-encryption differ, so
+            # byte-identity proves no rewrite happened — and proves all three rewrites are
+            # local-provider-scoped).
             assert by_name["personal-anthropic"]["secret_enc"] == _SECRET_ANTHROPIC
             assert json.loads(_BOX.decrypt(bytes(by_name[_CHOSEN_NAME]["secret_enc"]))) == {
                 **_DOC_KEPT,
                 "thinking": "off",
                 "context_window": 131072,
+                "thinking_format": _FORMAT_BACKFILL_DEFAULT,
             }
 
             # 5. The FKs that ride on colliding columns equal trunk's definitions:

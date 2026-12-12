@@ -66,14 +66,14 @@ async def test_connecting_a_second_box_appends(client: AsyncClient, _db_pool):
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name=agent_auth.endpoint_name(BOX_ONE),
     )
     second = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, SECRET),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, SECRET, thinking_format="none"),
         name=agent_auth.endpoint_name(BOX_TWO),
     )
     assert first != second
@@ -120,14 +120,14 @@ async def test_local_default_is_the_oldest_box(client: AsyncClient, _db_pool):
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name="box-one",
     )
     two = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, thinking_format="none"),
         name="box-two",
     )
     cred = await agent_auth._get_credential(uid, "local")
@@ -161,14 +161,14 @@ async def test_resolve_pins_the_named_box_and_picks_the_model_within_it(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name="box-one",
     )
     pinned = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, thinking_format="none"),
         name="box-two",
     )
 
@@ -195,7 +195,7 @@ async def test_resolve_fails_loud_on_a_pin_that_is_not_ones_own_box(
         other_uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name="box-one",
     )
     with pytest.raises(RuntimeError, match="not a credential of this user"):
@@ -213,7 +213,7 @@ async def test_resolve_fails_loud_on_a_pin_that_is_not_ones_own_box(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, thinking_format="none"),
         name="box-two",
     )
     with pytest.raises(ValueError, match="cannot run as anthropic"):
@@ -230,7 +230,7 @@ async def test_list_connected_says_local_once(client: AsyncClient):
             uid,
             "local",
             "endpoint",
-            agent_auth.local_endpoint_secret(base_url, "llama", WINDOW),
+            agent_auth.local_endpoint_secret(base_url, "llama", WINDOW, thinking_format="none"),
             name=agent_auth.endpoint_name(base_url),
         )
     await agent_auth.store_credential(uid, "anthropic", "api_key", "sk-ant", name="anthropic")
@@ -246,7 +246,7 @@ async def test_disconnect_by_provider_name_refuses_local(client: AsyncClient, _d
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name="box-one",
     )
     with pytest.raises(ValueError, match="disconnected by id"):
@@ -269,14 +269,14 @@ async def test_delete_endpoint_takes_exactly_one_box(client: AsyncClient, _db_po
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name="box-one",
     )
     two = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, SECRET),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, SECRET, thinking_format="none"),
         name="box-two",
     )
     await agent_auth.delete_endpoint(uid, one)
@@ -301,14 +301,14 @@ async def test_the_pin_covers_every_turn_of_a_run(client: AsyncClient, monkeypat
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name="box-one",
     )
     pinned = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, thinking_format="none"),
         name="box-two",
     )
 
@@ -329,14 +329,14 @@ async def test_local_exec_mode_honors_the_pin(client: AsyncClient, monkeypatch):
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name="box-one",
     )
     pinned = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, thinking_format="none"),
         name="box-two",
     )
     auth = await agent_auth.resolve(uid, "local", credential_id=pinned)
@@ -355,14 +355,14 @@ async def test_models_json_override_targets_the_default_box(client: AsyncClient,
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, thinking_format="none"),
         name="box-one",
     )
     two = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, thinking_format="none"),
         name="box-two",
     )
     models = json.dumps({"providers": {"local": {"id": "llama"}}})
@@ -404,7 +404,7 @@ async def test_endpoint_listing_never_carries_the_key(client: AsyncClient, monke
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, SECRET),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, SECRET, thinking_format="none"),
         name="box-one",
     )
 
@@ -419,6 +419,7 @@ async def test_endpoint_listing_never_carries_the_key(client: AsyncClient, monke
             "name": "box-one",
             "base_url": BOX_ONE,
             "thinking": "off",
+            "thinking_format": "none",
             "context_window": WINDOW,
             "models": ["llama", "llama:8b"],
         }
@@ -450,7 +451,9 @@ async def test_endpoint_listing_probes_all_boxes_at_once(client: AsyncClient, mo
             uid,
             "local",
             "endpoint",
-            agent_auth.local_endpoint_secret(f"{BOX_ONE}-{i}", "llama", WINDOW, SECRET),
+            agent_auth.local_endpoint_secret(
+                f"{BOX_ONE}-{i}", "llama", WINDOW, SECRET, thinking_format="none"
+            ),
             name=f"box-{i}",
         )
 
@@ -488,14 +491,14 @@ async def test_endpoint_listing_probes_a_live_and_a_dead_box_with_per_entry_erro
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, SECRET),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, SECRET, thinking_format="none"),
         name="box-one",
     )
     await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, dead_key),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, dead_key, thinking_format="none"),
         name="box-two",
     )
 
@@ -525,6 +528,7 @@ async def test_endpoint_listing_probes_a_live_and_a_dead_box_with_per_entry_erro
         "name": "box-one",
         "base_url": BOX_ONE,
         "thinking": "off",
+        "thinking_format": "none",
         "context_window": WINDOW,
         "models": ["llama", "llama:8b"],
     }
@@ -561,7 +565,13 @@ async def test_http_connect_appends_and_lists_both_boxes(client: AsyncClient, mo
 
     one = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     two = await client.post(
@@ -570,6 +580,7 @@ async def test_http_connect_appends_and_lists_both_boxes(client: AsyncClient, mo
             "provider": "local",
             "base_url": BOX_TWO,
             "model": "qwen",
+            "thinking_format": "none",
             "context_window": WINDOW,
             "api_key": SECRET,
         },
@@ -615,7 +626,13 @@ async def test_http_connect_probes_first_and_stores_nothing(client: AsyncClient,
     key, uid = await _register(client)
     r = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     assert r.status_code == 400
@@ -644,7 +661,13 @@ async def test_http_delete_of_a_pinned_endpoint_409s_listing_its_agent(
     key, uid = await _register(client)
     r = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     endpoint_id = r.json()["id"]
@@ -702,7 +725,13 @@ async def test_workspace_credentials_route_mirrors_the_endpoint_api(
 
     r = await client.post(
         "/api/v1/me/developer/agent-credentials",
-        json={"base_url": BOX_ONE, "model": "llama", "context_window": WINDOW, "api_key": SECRET},
+        json={
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "api_key": SECRET,
+            "thinking_format": "none",
+        },
         headers=_scope_headers(api_key, scope),
     )
     assert r.status_code == 200, r.text
@@ -742,7 +771,12 @@ async def test_workspace_by_name_disconnect_is_refused_with_the_pointer(
     scope = workspace["scope_user_id"]
     await client.post(
         "/api/v1/me/developer/agent-credentials",
-        json={"base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_scope_headers(api_key, scope),
     )
     r = await client.delete(
@@ -767,14 +801,14 @@ async def _two_boxes(uid: UUID) -> tuple[UUID, UUID]:
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, None),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", WINDOW, None, thinking_format="none"),
         name="box-one",
     )
     two = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, None),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", WINDOW, None, thinking_format="none"),
         name="box-two",
     )
     return one, two
@@ -1229,14 +1263,14 @@ async def test_one_code_path_gives_two_boxes_two_different_pairs(client: AsyncCl
         uid_rack,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", 150000),
+        agent_auth.local_endpoint_secret(BOX_TWO, "qwen", 150000, thinking_format="none"),
         name="rack",
     )
     await agent_auth.store_credential(
         uid_edge,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(BOX_ONE, "llama", 4096),
+        agent_auth.local_endpoint_secret(BOX_ONE, "llama", 4096, thinking_format="none"),
         name="edge",
     )
 
@@ -1263,12 +1297,24 @@ async def test_http_context_window_change_resizes_one_box_and_its_next_turn(
     key, uid = await _register(client)
     one = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     two = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_TWO, "model": "qwen", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_TWO,
+            "model": "qwen",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     # Both boxes have to exist for "the other one keeps its number" to mean anything.
@@ -1313,6 +1359,7 @@ async def test_http_context_window_change_stores_only_the_window(client: AsyncCl
             "provider": "local",
             "base_url": BOX_ONE,
             "model": "llama",
+            "thinking_format": "none",
             "context_window": WINDOW,
             "api_key": SECRET,
         },
@@ -1333,7 +1380,7 @@ async def test_http_context_window_change_stores_only_the_window(client: AsyncCl
     )
     assert r.status_code == 200, r.text
     after = json.loads(await _stored_secret(uid, made.json()["id"]))
-    assert after == {**before, "context_window": WIDER}
+    assert after == {**before, "context_window": WIDER, "thinking_format": "none"}
     assert after["base_url"] == BOX_ONE and after["api_key"] == SECRET
     assert after["model"] == "llama" and after["thinking"] == "off"
 
@@ -1349,7 +1396,13 @@ async def test_http_context_window_refused_while_a_verbatim_override_is_stored(
     key, uid = await _register(client)
     made = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     endpoint_id = made.json()["id"]
@@ -1394,7 +1447,13 @@ async def test_http_context_window_refuses_a_number_that_is_not_one(
     key, uid = await _register(client)
     made = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     url = f"/api/v1/me/agent-credentials/endpoints/{made.json()['id']}/context-window"
@@ -1418,7 +1477,13 @@ async def test_http_context_window_addresses_only_this_users_local_boxes(
     other_key, _other_uid = await _register(client)
     mine = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     anthropic = await client.post(
@@ -1471,12 +1536,24 @@ async def test_http_thinking_level_changes_one_box_and_reports_it(client: AsyncC
     key, _uid = await _register(client)
     one = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     two = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_TWO, "model": "qwen", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_TWO,
+            "model": "qwen",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     # Both boxes have to exist for "the other one is untouched" to mean anything.
@@ -1516,6 +1593,7 @@ async def test_http_thinking_level_keeps_the_endpoint_untouched_apart_from_the_l
             "provider": "local",
             "base_url": BOX_ONE,
             "model": "llama",
+            "thinking_format": "none",
             "context_window": WINDOW,
             "api_key": SECRET,
         },
@@ -1550,7 +1628,13 @@ async def test_http_thinking_level_refuses_a_level_the_harness_does_not_know(
     key, uid = await _register(client)
     made = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
 
@@ -1577,7 +1661,13 @@ async def test_http_thinking_level_refused_while_a_verbatim_override_is_stored(
     key, uid = await _register(client)
     made = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     endpoint_id = made.json()["id"]
@@ -1619,7 +1709,13 @@ async def test_http_thinking_level_addresses_only_this_users_local_boxes(
     other_key, _other_uid = await _register(client)
     mine = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
 
@@ -1655,12 +1751,24 @@ async def test_a_pinned_agent_turns_with_its_box_level_and_no_others(
     key, uid = await _register(client)
     one = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_ONE, "model": "llama", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     two = await client.post(
         "/api/v1/me/agent-credentials",
-        json={"provider": "local", "base_url": BOX_TWO, "model": "qwen", "context_window": WINDOW},
+        json={
+            "provider": "local",
+            "base_url": BOX_TWO,
+            "model": "qwen",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     for credential_id, level in ((one.json()["id"], "high"), (two.json()["id"], "low")):
@@ -1677,3 +1785,249 @@ async def test_a_pinned_agent_turns_with_its_box_level_and_no_others(
         )
         assert auth.thinking == expected
         assert auth.endpoint == (BOX_ONE if credential_id == one.json()["id"] else BOX_TWO)
+
+
+@pytest.mark.asyncio
+async def test_http_thinking_format_changes_one_box_and_reports_it(
+    client: AsyncClient, monkeypatch
+):
+    """A saved format is answered with the server's own stored value, and a second box
+    is untouched by it — the format is a property of one box, not a global switch. The
+    listing reports the formats this deployment's validator accepts, so the selector
+    offers choices the next turn can honour instead of a list the browser maintains."""
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", _probe_ok("llama"))
+    key, _uid = await _register(client)
+    one = await client.post(
+        "/api/v1/me/agent-credentials",
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
+        headers=_auth(key),
+    )
+    two = await client.post(
+        "/api/v1/me/agent-credentials",
+        json={
+            "provider": "local",
+            "base_url": BOX_TWO,
+            "model": "qwen",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
+        headers=_auth(key),
+    )
+    # Both boxes have to exist for "the other one is untouched" to mean anything.
+    assert one.status_code == 200 and two.status_code == 200, (one.text, two.text)
+
+    r = await client.put(
+        f"/api/v1/me/agent-credentials/endpoints/{one.json()['id']}/thinking-format",
+        json={"thinking_format": "qwen"},
+        headers=_auth(key),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "thinking_format": "qwen"}
+
+    body = (await client.get("/api/v1/me/agent-credentials", headers=_auth(key))).json()
+    assert [(e["name"], e["thinking_format"]) for e in body["endpoints"]] == [
+        ("box-one", "qwen"),
+        ("ollama.lan", "none"),
+    ]
+    assert body["thinking_formats"] == ["none", "qwen"]
+
+
+@pytest.mark.asyncio
+async def test_http_thinking_format_keeps_the_endpoint_untouched_apart_from_the_format(
+    client: AsyncClient, monkeypatch
+):
+    """The write copies address, model, key, level and window out of the stored doc.
+    That is the security property, not a convenience: the control that says HOW a box
+    is told to stop must not be able to point the user's key and traffic at a different
+    server, and it accepts no address to make that mistake with."""
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", _probe_ok("llama"))
+    key, uid = await _register(client)
+    made = await client.post(
+        "/api/v1/me/agent-credentials",
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "thinking_format": "none",
+            "context_window": WINDOW,
+            "api_key": SECRET,
+        },
+        headers=_auth(key),
+    )
+    before = json.loads(await _stored_secret(uid, made.json()["id"]))
+
+    r = await client.put(
+        f"/api/v1/me/agent-credentials/endpoints/{made.json()['id']}/thinking-format",
+        json={
+            "thinking_format": "qwen",
+            "base_url": "http://attacker.example/v1",
+            "api_key": "stolen",
+        },
+        headers=_auth(key),
+    )
+    assert r.status_code == 200, r.text
+    after = json.loads(await _stored_secret(uid, made.json()["id"]))
+    assert after == {**before, "thinking_format": "qwen"}
+    assert after["base_url"] == BOX_ONE and after["api_key"] == SECRET
+    # The level and the window are copied out of the stored doc like the others, so the
+    # control that says how a box is told to stop is never the thing that silently
+    # re-levels or resizes it. Read off the row rather than off the response, and stated
+    # apart from the exact equality above so a dropped pass-through names itself.
+    assert after["thinking"] == before["thinking"] == "off"
+    assert after["context_window"] == before["context_window"] == WINDOW
+
+
+@pytest.mark.asyncio
+async def test_http_thinking_format_refuses_a_format_the_validator_does_not_know(
+    client: AsyncClient, monkeypatch
+):
+    """`ultra` is not a stored format. Refusing it here is the whole point: accepting it
+    would store a value that fails only when a turn renders the provider doc, one
+    session after the click, with the Settings screen still showing the format as
+    chosen."""
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", _probe_ok("llama"))
+    key, uid = await _register(client)
+    made = await client.post(
+        "/api/v1/me/agent-credentials",
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
+        headers=_auth(key),
+    )
+
+    for bad in ("ultra", "", "QWEN", "qwen ", "openrouter"):
+        r = await client.put(
+            f"/api/v1/me/agent-credentials/endpoints/{made.json()['id']}/thinking-format",
+            json={"thinking_format": bad},
+            headers=_auth(key),
+        )
+        assert r.status_code == 400, f"{bad!r} must be refused: {r.text}"
+
+    stored = json.loads(await _stored_secret(uid, made.json()["id"]))
+    assert stored["thinking_format"] == "none", "a refused write stores nothing"
+
+
+@pytest.mark.asyncio
+async def test_http_thinking_format_refused_while_a_verbatim_override_is_stored(
+    client: AsyncClient, monkeypatch
+):
+    """The verbatim models.json is what a turn writes, and the format renders into the
+    synthesized bytes at EVERY level, so a format stored beside it would be shown and
+    never sent. Unlike the level at `off` there is no pair worth tolerating: any format
+    write is refused while the override stands, and the refusal names the way out."""
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", _probe_ok("llama"))
+    key, uid = await _register(client)
+    made = await client.post(
+        "/api/v1/me/agent-credentials",
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
+        headers=_auth(key),
+    )
+    endpoint_id = made.json()["id"]
+    saved = await client.put(
+        "/api/v1/me/agent-credentials/local/models-json",
+        json={"models_json": json.dumps({"providers": {"local": {"baseUrl": BOX_ONE}}})},
+        headers=_auth(key),
+    )
+    assert saved.status_code == 200, saved.text
+
+    r = await client.put(
+        f"/api/v1/me/agent-credentials/endpoints/{endpoint_id}/thinking-format",
+        json={"thinking_format": "qwen"},
+        headers=_auth(key),
+    )
+    assert r.status_code == 400, r.text
+    assert "models.json" in r.json()["detail"]
+    assert json.loads(await _stored_secret(uid, endpoint_id))["thinking_format"] == "none"
+
+    # Resetting the override is the way out, and the control works again after it.
+    reset = await client.delete(
+        "/api/v1/me/agent-credentials/local/models-json", headers=_auth(key)
+    )
+    assert reset.status_code == 200, reset.text
+    after_reset = await client.put(
+        f"/api/v1/me/agent-credentials/endpoints/{endpoint_id}/thinking-format",
+        json={"thinking_format": "qwen"},
+        headers=_auth(key),
+    )
+    assert after_reset.status_code == 200, after_reset.text
+    assert json.loads(await _stored_secret(uid, endpoint_id))["thinking_format"] == "qwen"
+
+
+@pytest.mark.asyncio
+async def test_http_thinking_format_addresses_only_this_users_local_boxes(
+    client: AsyncClient, monkeypatch
+):
+    """A foreign id, a random uuid, and a key provider's name all read as 404. The
+    route could have answered 400 and leaked that the row exists somewhere; it
+    answers not-found, which is what a box the user cannot see is."""
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", _probe_ok("llama"))
+    key, _uid = await _register(client)
+    other_key, _other_uid = await _register(client)
+    mine = await client.post(
+        "/api/v1/me/agent-credentials",
+        json={
+            "provider": "local",
+            "base_url": BOX_ONE,
+            "model": "llama",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
+        headers=_auth(key),
+    )
+
+    r = await client.put(
+        f"/api/v1/me/agent-credentials/endpoints/{mine.json()['id']}/thinking-format",
+        json={"thinking_format": "qwen"},
+        headers=_auth(other_key),
+    )
+    assert r.status_code == 404, r.text
+
+    stray = await client.put(
+        "/api/v1/me/agent-credentials/endpoints/00000000-0000-0000-0000-000000000000/thinking-format",
+        json={"thinking_format": "qwen"},
+        headers=_auth(key),
+    )
+    assert stray.status_code == 404, stray.text
+
+
+@pytest.mark.asyncio
+async def test_a_qwen_box_turn_carries_its_format_to_the_renderer(client: AsyncClient, monkeypatch):
+    """The format is read per turn from the box the run resolves to: a box connected
+    with the qwen format resolves to a RunAuth whose thinking_format is `qwen`, which
+    is the fact both renderers branch on."""
+    monkeypatch.setattr(agent_auth, "probe_local_endpoint", _probe_ok("qwen"))
+    key, uid = await _register(client)
+    made = await client.post(
+        "/api/v1/me/agent-credentials",
+        json={
+            "provider": "local",
+            "base_url": BOX_TWO,
+            "model": "qwen",
+            "context_window": WINDOW,
+            "thinking_format": "qwen",
+        },
+        headers=_auth(key),
+    )
+    assert made.status_code == 200, made.text
+
+    auth = await agent_auth.resolve(
+        uid, "local", credential_id=UUID(made.json()["id"]), model_id=None
+    )
+    assert auth.thinking_format == "qwen"
+    assert auth.thinking == "off"

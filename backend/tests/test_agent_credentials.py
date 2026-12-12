@@ -82,6 +82,7 @@ async def test_connect_local_without_key(client: AsyncClient, _stub_probe):
             "provider": "local",
             "base_url": "http://my-host:11434/v1",
             "model": "llama3.1:8b",
+            "thinking_format": "none",
             "context_window": WINDOW,
         },
         headers=_auth(key),
@@ -98,6 +99,7 @@ async def test_connect_local_without_key(client: AsyncClient, _stub_probe):
         "api_key": None,
         # The window the form stated is stored as stated: this is the number that box's next
         # turn is sized from, and nothing else in Stash picks it.
+        "thinking_format": "none",
         "context_window": WINDOW,
         # Connecting names a box, not how much it thinks: the stored level is the
         # one that describes today's behaviour, and only the level control moves it.
@@ -114,6 +116,7 @@ async def test_connect_local_with_key_stores_it(client: AsyncClient, _stub_probe
             "provider": "local",
             "base_url": "https://tunnel.example/v1",
             "model": "qwen2:7b",
+            "thinking_format": "none",
             "context_window": WINDOW,
             "api_key": "my-local-secret",
         },
@@ -167,12 +170,38 @@ async def test_connect_local_refuses_a_window_below_the_floor(client: AsyncClien
             "provider": "local",
             "base_url": "http://host:11434/v1",
             "model": "qwen2:7b",
+            "thinking_format": "none",
             "context_window": 512,
         },
         headers=_auth(key),
     )
     assert r.status_code == 400, r.text
     assert r.json()["detail"] == agent_auth.LOCAL_CONTEXT_WINDOW_HINT
+    stored = await client.get(LIST_URL, headers=_auth(key))
+    assert stored.json()["local"] is None
+
+
+@pytest.mark.asyncio
+async def test_connect_local_refuses_a_format_the_validator_does_not_know(client: AsyncClient):
+    """STAS-551: the format is the owner's stated fact, validated by the one enum the
+    renderers branch on. A connect body claiming a format the harness does not know is
+    refused with the validator's own hint and stores nothing — accepting it would store
+    a control that fails only when a turn renders the provider doc, one session after
+    the click, with Settings still showing the format as chosen."""
+    key = await _register(client)
+    r = await client.post(
+        "/api/v1/me/agent-credentials",
+        json={
+            "provider": "local",
+            "base_url": "http://host:11434/v1",
+            "model": "qwen2:7b",
+            "thinking_format": "ultra",
+            "context_window": WINDOW,
+        },
+        headers=_auth(key),
+    )
+    assert r.status_code == 400, r.text
+    assert r.json()["detail"] == agent_auth.LOCAL_THINKING_FORMAT_HINT
     stored = await client.get(LIST_URL, headers=_auth(key))
     assert stored.json()["local"] is None
 
@@ -262,6 +291,7 @@ async def test_disconnect_local_by_provider_name_is_refused(client: AsyncClient,
             "provider": "local",
             "base_url": "http://host:11434/v1",
             "model": "m",
+            "thinking_format": "none",
             "context_window": WINDOW,
         },
         headers=_auth(key),
@@ -303,6 +333,7 @@ async def _connect_local(
             "provider": "local",
             "base_url": base_url,
             "model": model,
+            "thinking_format": "none",
             "context_window": context_window,
             "api_key": api_key,
         },
@@ -532,6 +563,7 @@ async def test_list_returns_local_doc_including_its_key(client: AsyncClient, _st
         "base_url": "http://tunnel.example/v1",
         "model": "llama3.1:8b",
         "api_key": "sk-local-abcdef",
+        "thinking_format": "none",
         "context_window": 32768,
         "thinking": "off",
     }
@@ -548,6 +580,7 @@ async def test_list_returns_local_doc_keyless(client: AsyncClient, _stub_probe):
         "base_url": "http://tunnel.example/v1",
         "model": "llama3.1:8b",
         "api_key": None,
+        "thinking_format": "none",
         "context_window": 32768,
         "thinking": "off",
     }
@@ -568,6 +601,9 @@ async def test_list_local_is_null_when_nothing_connected(client: AsyncClient):
         # resolution it had before the setting existed.
         "default_credential_id": None,
         "thinking_levels": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+        # The format enum this deployment's validator accepts, reported the same way:
+        # a format the server would refuse is one the browser must never offer.
+        "thinking_formats": ["none", "qwen"],
     }
 
 
@@ -689,6 +725,7 @@ async def test_local_test_lists_models_and_sends_the_key(
         json={
             "base_url": endpoint.base_url,
             "model": "mock-model-1",
+            "thinking_format": "none",
             "context_window": WINDOW,
             "api_key": "sk-local",
         },
@@ -712,7 +749,12 @@ async def test_local_test_omits_the_header_when_keyless(
     key = await _register(client)
     r = await client.post(
         TEST_URL,
-        json={"base_url": endpoint.base_url, "model": "mock-model-1", "context_window": WINDOW},
+        json={
+            "base_url": endpoint.base_url,
+            "model": "mock-model-1",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     assert r.json()["ok"] is True
@@ -732,6 +774,7 @@ async def test_local_test_surfaces_the_provider_error_body(
         json={
             "base_url": endpoint.base_url,
             "model": "mock-model-1",
+            "thinking_format": "none",
             "context_window": WINDOW,
             "api_key": "sk-wrong",
         },
@@ -752,7 +795,12 @@ async def test_local_test_flags_a_redirect_instead_of_following_it(
     key = await _register(client)
     r = await client.post(
         TEST_URL,
-        json={"base_url": endpoint.base_url, "model": "mock-model-1", "context_window": WINDOW},
+        json={
+            "base_url": endpoint.base_url,
+            "model": "mock-model-1",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     body = r.json()
@@ -770,7 +818,12 @@ async def test_local_test_flags_a_success_that_is_not_a_model_list(
     key = await _register(client)
     r = await client.post(
         TEST_URL,
-        json={"base_url": endpoint.base_url, "model": "mock-model-1", "context_window": WINDOW},
+        json={
+            "base_url": endpoint.base_url,
+            "model": "mock-model-1",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     body = r.json()
@@ -785,7 +838,12 @@ async def test_local_test_reports_connection_refused(client: AsyncClient):
     key = await _register(client)
     r = await client.post(
         TEST_URL,
-        json={"base_url": _refused_base_url(), "model": "mock-model-1", "context_window": WINDOW},
+        json={
+            "base_url": _refused_base_url(),
+            "model": "mock-model-1",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     assert r.status_code == 200, r.text
@@ -806,7 +864,12 @@ async def test_local_test_reports_timeout(
     key = await _register(client)
     r = await client.post(
         TEST_URL,
-        json={"base_url": endpoint.base_url, "model": "mock-model-1", "context_window": WINDOW},
+        json={
+            "base_url": endpoint.base_url,
+            "model": "mock-model-1",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     body = r.json()
@@ -825,7 +888,12 @@ async def test_local_test_validates_before_dialing(
     key = await _register(client)
     r = await client.post(
         TEST_URL,
-        json={"base_url": "my-host:11434/v1", "model": "mock-model-1", "context_window": WINDOW},
+        json={
+            "base_url": "my-host:11434/v1",
+            "model": "mock-model-1",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     assert r.status_code == 400
@@ -838,7 +906,12 @@ async def test_local_test_requires_model(client: AsyncClient):
     key = await _register(client)
     r = await client.post(
         TEST_URL,
-        json={"base_url": "http://127.0.0.1:9/v1", "model": "  ", "context_window": WINDOW},
+        json={
+            "base_url": "http://127.0.0.1:9/v1",
+            "model": "  ",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_auth(key),
     )
     assert r.status_code == 400
@@ -848,7 +921,13 @@ async def test_local_test_requires_model(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_local_test_requires_auth(client: AsyncClient):
     r = await client.post(
-        TEST_URL, json={"base_url": "http://127.0.0.1:9/v1", "model": "m", "context_window": WINDOW}
+        TEST_URL,
+        json={
+            "base_url": "http://127.0.0.1:9/v1",
+            "model": "m",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
     )
     assert r.status_code == 401
 
@@ -869,6 +948,7 @@ async def test_local_test_is_a_pure_probe(
         json={
             "base_url": endpoint.base_url,
             "model": "mock-model-1",
+            "thinking_format": "none",
             "context_window": WINDOW,
             "api_key": "candidate",
         },
@@ -879,6 +959,7 @@ async def test_local_test_is_a_pure_probe(
         "base_url": stored.base_url,
         "model": "stored-model",
         "api_key": "stored-key",
+        "thinking_format": "none",
         "context_window": 32768,
         "thinking": "off",
     }

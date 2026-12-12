@@ -268,9 +268,13 @@ def test_pi_argv_is_the_verified_one_shot_form():
         resume=False,
         system_prompt="sys",
         model="mock-1",
-        # `off` is the level every box was migrated to, and this literal is the
-        # argv those boxes already run with: naming a level here is the proof
-        # that the level changes nothing when it asks for nothing.
+        # `off` is named on argv like every other level. It used to be omitted --
+        # the premise was that asking pi for nothing left the argv as it was before
+        # levels existed -- and STAS-551 measured that premise false against the pinned
+        # pi build: a turn that names no level sends enable_thinking true for a model
+        # that declares reasoning, so silence is not "no thinking". `--thinking off`
+        # is what puts enable_thinking false on the wire; for a box that declares no
+        # reasoning it is wire-neutral.
         thinking="off",
     )
     assert argv == [
@@ -284,6 +288,8 @@ def test_pi_argv_is_the_verified_one_shot_form():
         "--append-system-prompt",
         "sys",
         "--no-extensions",
+        "--thinking",
+        "off",
     ]
 
 

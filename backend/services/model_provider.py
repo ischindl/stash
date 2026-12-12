@@ -39,3 +39,35 @@ LOCAL = Provider("local", "STASH_LOCAL_KEY")
 # level at `off`).
 THINKING_OFF = "off"
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+# The thinking FORMAT of a local endpoint: which wire knob this box's owner says stops
+# it thinking. This is a stored fact about the box, stated by its owner at connect and
+# correctable per row afterwards - never detected from a probe and never defaulted.
+#
+# `none` is NOT an absence, not a default and not a fallback: it is the owner's
+# assertion that this box exposes no knob this product can drive. A `none` box keeps
+# exactly the bytes it gets today, key for key. `qwen` is the first and only format
+# whose off-switch this product can drive, and it exists for one measured reason
+# (intake A/B on the founder's Qwen3/vLLM box, re-measured 2026-12-12 in STAS-551:
+# same decode speed ~30-40 tok/s, but with the box uncontrolled the whole 600-token
+# output budget went to reasoning with zero useful tokens, while
+# chat_template_kwargs {enable_thinking: false} returned reasoning_tokens 0 and 277-326
+# useful tokens).
+#
+# The enum value names the box family, not pi's field spelling: pi's own internal
+# choice of field names is pi's business and is not the source of truth here. The
+# stored key decides only whether we declare the capability at all, and which pi
+# compat spelling the renderer writes - measured 2026-12-12 against the pinned pi
+# 1.5.2 build and the founder box: vLLM IGNORES a top-level `enable_thinking` (the
+# `qwen` spelling, reasoning_tokens 33 vs 0) and honors
+# `chat_template_kwargs {enable_thinking: false, preserve_thinking: true}` (the
+# `qwen-chat-template` spelling, reasoning_tokens 0 twice).
+THINKING_FORMAT_NONE = "none"
+THINKING_FORMAT_QWEN = "qwen"
+THINKING_FORMATS = (THINKING_FORMAT_NONE, THINKING_FORMAT_QWEN)
+
+# The compat.thinkingFormat value the pi provider doc carries for format `qwen`:
+# the spelling of the pinned pi 1.5.2 bundle whose wire shape is
+# chat_template_kwargs - the only shape measured to zero the reasoning on the
+# founder's vLLM box (see the measured note above).
+PI_QWEN_COMPAT_THINKING_FORMAT = "qwen-chat-template"

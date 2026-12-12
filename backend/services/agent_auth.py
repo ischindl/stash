@@ -106,6 +106,9 @@ class RunAuth:
     # can ask for it. Only the local lane has one; the other harnesses take
     # their thinking from their own provider, never from this field.
     thinking: str | None = None
+    # The thinking format stored for that endpoint: which wire knob the box's
+    # off-switch is expressed in. Only the local lane has one, beside the level.
+    thinking_format: str | None = None
 
 
 def costs_platform_tokens(auth: RunAuth) -> bool:
@@ -146,6 +149,12 @@ LOCAL_BASE_URL_HINT = (
 # Same reason as the base-URL hint above: the route that sets the level and the
 # form that calls it must not learn two different messages for one mistake.
 LOCAL_THINKING_HINT = "thinking must be one of: " + ", ".join(model_provider.THINKING_LEVELS)
+
+# Same reason again: the connect form, the format setter's route and the reader's
+# refusal must all speak with one voice about the format.
+LOCAL_THINKING_FORMAT_HINT = "thinking_format must be one of: " + ", ".join(
+    model_provider.THINKING_FORMATS
+)
 
 # How big a box's window is, and how much of it a turn may spend.
 #
@@ -196,22 +205,30 @@ def local_endpoint_doc(
     context_window: int,
     api_key: str | None = None,
     thinking: str = model_provider.THINKING_OFF,
+    *,
+    thinking_format: str,
 ) -> dict:
     """The validated local endpoint form as a doc: the base URL the box dials,
-    the model id on it, an optional key, and the reasoning level to ask it for.
+    the model id on it, an optional key, the reasoning level to ask it for, and
+    the format that box's off-switch is expressed in.
 
     One validation surface for every place that takes these values — the
     personal connect, the workspace connect, and the pre-save test — so all of
     them refuse bad input with the same words, and every doc that can exist carries
-    all five keys: base URL, model, window, key, level. There is no doc shape without
-    `thinking` or without `context_window`: the reader refuses one, so a writer that
-    could produce either is a bug, not a legacy path.
+    all six keys: base URL, model, window, key, level, format. There is no doc shape without
+    `thinking`, without `context_window`, or without `thinking_format`: the reader refuses
+    one, so a writer that could produce any of them is a bug, not a legacy path.
 
     `context_window` is required and has no default, because it is a property of the box
     that only its owner knows: a default here would be the invented number this setting
     replaced, arriving on the wire as a request the server cannot serve. The floor is
     checked HERE and nowhere else, so a sub-floor pair can never be stored and the reader
     needs no second arithmetic gate to fall out of agreement with.
+
+    `thinking_format` is required and has no default for the same reason `context_window`
+    has none: it is a fact about the box that only its owner knows, stated at connect and
+    never detected. `none` is the owner's assertion that this box exposes no knob this
+    product can drive - not an absence, not a default, and not a fallback.
 
     `thinking` defaults to `off` only for the places that create an endpoint
     without being asked for a level (connect, and the pre-save test, which dials
@@ -238,12 +255,15 @@ def local_endpoint_doc(
         raise ValueError(LOCAL_CONTEXT_WINDOW_HINT)
     if thinking not in model_provider.THINKING_LEVELS:
         raise ValueError(LOCAL_THINKING_HINT)
+    if thinking_format not in model_provider.THINKING_FORMATS:
+        raise ValueError(LOCAL_THINKING_FORMAT_HINT)
     return {
         "base_url": base_url,
         "model": model,
         "context_window": context_window,
         "api_key": (api_key or "").strip() or None,  # keyless endpoints are common
         "thinking": thinking,
+        "thinking_format": thinking_format,
     }
 
 
@@ -253,12 +273,18 @@ def local_endpoint_secret(
     context_window: int,
     api_key: str | None = None,
     thinking: str = model_provider.THINKING_OFF,
+    *,
+    thinking_format: str,
 ) -> str:
     """The stored doc for a local endpoint credential — an endpoint, not a bare
     key. Shared by the personal and the workspace connect endpoints so both
     validate and store one shape.
     """
-    return json.dumps(local_endpoint_doc(base_url, model, context_window, api_key, thinking))
+    return json.dumps(
+        local_endpoint_doc(
+            base_url, model, context_window, api_key, thinking, thinking_format=thinking_format
+        )
+    )
 
 
 def endpoint_name(base_url: str) -> str:
@@ -631,7 +657,9 @@ async def account_route(
     if await default_credential_id(user_id) is not None:
         doc = await _flagged_doc(user_id, credential_id)
         await require_answered_endpoint(doc)
-        return llm.local_route(doc["base_url"], model_id or doc["model"], doc["api_key"])
+        return llm.local_route(
+            doc["base_url"], model_id or doc["model"], doc["api_key"], provider_kwargs_for(doc)
+        )
     if settings.ANTHROPIC_API_KEY:
         return llm.anthropic_route()
     if credential_id is not None:
@@ -645,7 +673,9 @@ async def account_route(
             "answers scoped lanes on"
         )
     await require_answered_endpoint(doc)
-    return llm.local_route(doc["base_url"], model_id or doc["model"], doc["api_key"])
+    return llm.local_route(
+        doc["base_url"], model_id or doc["model"], doc["api_key"], provider_kwargs_for(doc)
+    )
 
 
 async def scoped_deployment_route() -> llm.Route | None:
@@ -662,7 +692,11 @@ async def scoped_deployment_route() -> llm.Route | None:
     if endpoint is None:
         return None
     await require_answered_box(endpoint, settings.SCOPED_MODEL_API_KEY)
-    return llm.local_route(endpoint, settings.SCOPED_MODEL_ID, settings.SCOPED_MODEL_API_KEY)
+    # The deployment's named box has no credential doc: its owner stated no thinking
+    # format, so there is no stored fact to render and the fragment is the empty one.
+    # This is not a fallback for a missing doc — a deployment endpoint simply is not a
+    # stored endpoint, and inventing a format for it would be detecting a knob nobody stated.
+    return llm.local_route(endpoint, settings.SCOPED_MODEL_ID, settings.SCOPED_MODEL_API_KEY, {})
 
 
 async def describe_scoped_lane(user_id: UUID) -> dict:
@@ -803,6 +837,11 @@ async def list_local_endpoints(user_id: UUID) -> list[dict]:
             # it belongs on the row that names the box — not on the agent that runs
             # on it, and not on the model id, which is an opaque string here.
             "thinking": doc["thinking"],
+            # The format its owner stated: how this box's off-switch is expressed on
+            # the wire. Reported on the row that names the box for the same reason the
+            # level is — a control the Settings row shows must be a control the row's
+            # own doc carries.
+            "thinking_format": doc["thinking_format"],
             # The window its owner stated, reported on the row that names the box: it is
             # the number that box's next turn is built from, and the only one he can fix.
             "context_window": doc["context_window"],
@@ -837,6 +876,7 @@ def _endpoint_summary(credential_id: UUID, name: str, secret_enc) -> dict:
         "name": name,
         "base_url": doc["base_url"],
         "thinking": doc["thinking"],
+        "thinking_format": doc["thinking_format"],
         "context_window": doc["context_window"],
         "models": doc.get("models") or [doc["model"]],
     }
@@ -1070,12 +1110,14 @@ def _local_credential_doc(cred: dict) -> dict:
     """The stored local endpoint doc, refused unless it is the one current shape.
 
     Every key is required and none of them is ever invented here. A doc that predates
-    `thinking` is carried forward by migration 0272 and one that predates
-    `context_window` by migration 0275, so a doc missing either one means that migration
+    `thinking` is carried forward by migration 0272, one that predates
+    `context_window` by migration 0275, and one that predates
+    `thinking_format` by migration 0281, so a doc missing any of them means that migration
     did not run. — running a turn whose reasoning level nobody named is the failure this
-    setting exists to end, and running one whose window nobody stated puts a made-up size
-    on the wire and asks the box for output it cannot serve. These two refusals are what
-    stop a half-migrated database running on numbers nobody chose.
+    setting exists to end, running one whose window nobody stated puts a made-up size
+    on the wire and asks the box for output it cannot serve, and running one whose format
+    nobody stated leaves `off` unexpressible on a box that has a knob. These refusals are
+    what stop a half-migrated database running on numbers nobody chose.
     """
     doc = json.loads(cred["secret"])
     base_url = doc.get("base_url")
@@ -1098,11 +1140,29 @@ def _local_credential_doc(cred: dict) -> dict:
         )
     if isinstance(doc["context_window"], bool) or not isinstance(doc["context_window"], int):
         raise ValueError(LOCAL_CONTEXT_WINDOW_HINT)
+    # The format's refusal sits AFTER the window's for the same ordering reason: a doc
+    # missing both window and format is a pre-0275 row, and the test that means "the
+    # window was never stored" must report the window. No `doc.get("thinking_format", ...)`
+    # anywhere: absence is a refusal naming the migration, never a repaired default.
+    if "thinking_format" not in doc:
+        raise ValueError(
+            f"local credential is missing thinking_format (migration 0281 not applied?); "
+            f"{LOCAL_THINKING_FORMAT_HINT}"
+        )
+    if doc["thinking_format"] not in model_provider.THINKING_FORMATS:
+        raise ValueError(
+            f"local credential thinking_format is not a format: {doc['thinking_format']!r}"
+        )
     return doc
 
 
 def _synthesized_models_json(
-    base_url: str, model: str, context_window: int, key_ref: str, thinking: str
+    base_url: str,
+    model: str,
+    context_window: int,
+    key_ref: str,
+    thinking: str,
+    thinking_format: str,
 ) -> str:
     """The default pi provider config for a connected local endpoint — the
     single synthesis path, used by every turn and by the Settings reader when
@@ -1114,12 +1174,19 @@ def _synthesized_models_json(
     OUTPUT_CEILING_TOKENS and ANSWER_ROOM_TOKENS). Neither is a property of the model id
     or of this file any more.
 
-    `thinking` is the endpoint's stored level, and `off` adds nothing beyond those two
-    numbers: the file is then identical in shape to the one Stash shipped before the level
-    existed (no `reasoning` on the model, no thinking flag in `compat`), which is what lets
-    an endpoint that never chose a level keep behaving exactly as it behaves now.
+    `thinking_format` decides whether this box gets a stop-thinking declaration at all,
+    and the format keys are level-independent: a box that can be told to stop thinking
+    can be told at every level, so they ride at `off` exactly as they ride above it.
+    Only the BUDGET key is level-gated. For format `qwen` the model declares `reasoning`
+    and `compat` carries pi's `qwen-chat-template` spelling at every level — the wire
+    shape behind that spelling is `chat_template_kwargs {enable_thinking: ...}`, measured
+    2026-12-12 (STAS-551) to be the only shape that zeroes reasoning on the founder's
+    vLLM box; the top-level `enable_thinking` shape pi's plain `qwen` spelling sends is
+    ignored there. For format `none` — the owner's assertion that this box exposes no
+    knob — the file is identical in shape to the one Stash shipped before the level
+    existed: no `reasoning` on the model, no thinking flag in `compat`, key for key.
 
-    Above `off`, two keys are what makes the level reach the wire at all, both
+    Above `off`, the budget key is what makes the level reach the wire at all, both
     measured off the wire rather than read off pi's schema: `pi` only computes a
     thinking budget for a model that declares `reasoning`, and it only names the
     request field when `compat` says this server takes one. `reasoning_effort`
@@ -1139,6 +1206,12 @@ def _synthesized_models_json(
         "supportsDeveloperRole": False,
         "supportsReasoningEffort": False,
     }
+    if thinking_format == model_provider.THINKING_FORMAT_QWEN:
+        # Level-independent: the declaration says this box CAN be told to stop,
+        # which is true at every level. pi's qwen-chat-template branch turns it into
+        # chat_template_kwargs {enable_thinking: <the level asked>}, false at `off`.
+        model_entry["reasoning"] = True
+        compat["thinkingFormat"] = model_provider.PI_QWEN_COMPAT_THINKING_FORMAT
     if thinking != model_provider.THINKING_OFF:
         model_entry["reasoning"] = True
         compat["supportsThinkingTokenBudget"] = True
@@ -1156,6 +1229,32 @@ def _synthesized_models_json(
         },
         indent=2,
     )
+
+
+def provider_kwargs_for(doc: dict) -> dict:
+    """The chat-completions body fragment the curator lane merges for this doc.
+
+    The single decision function for the non-pi lane: `qwen` plus `off` returns
+    `{"chat_template_kwargs": {"enable_thinking": False}}` — the wire shape measured
+    2026-12-12 (STAS-551, founder box) to zero the reasoning that otherwise ate the
+    whole output budget (intake A/B: 427-600 reasoning tokens of 600 with zero useful
+    tokens, versus reasoning_tokens 0 and 277-326 useful tokens with the fragment).
+    Every other (format, level) pair returns `{}`: above `off` the pi lane's budget
+    arithmetic is pi's to do, and a second copy of those numbers here would be invented
+    constants; for a `none` box the owner has said there is no knob, and merging anything
+    would be this product claiming a control the owner denied.
+
+    A decided dict, not a string fallback: the two lanes speak two protocols and each
+    renders the one stored fact into its own wire shape — two renderers, one source of
+    truth. Neither renderer branches on an unknown format value because the validator
+    upstream refuses one.
+    """
+    if (
+        doc["thinking_format"] == model_provider.THINKING_FORMAT_QWEN
+        and doc["thinking"] == model_provider.THINKING_OFF
+    ):
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    return {}
 
 
 def endpoint_origin(url: str) -> tuple[str, str, int]:
@@ -1234,11 +1333,16 @@ def _local_auth(cred: dict, home: str = _SPRITE_HOME, model_override: str | None
     rides in two of those bytes (`model.reasoning` and the compat flag that names
     the budget field), and a hand-written file that does not carry them would let
     the Settings screen say `low` while the request carries no budget at all.
+    A `qwen`-format box with a stored override is refused the same way at every
+    level: the format rides in those same bytes (`model.reasoning` plus the compat
+    thinking-format key), and Settings must not be able to claim a stop-thinking
+    control the wire never carries.
     """
     doc = _local_credential_doc(cred)
     base_url = doc["base_url"]
     model = model_override or doc["model"]
     thinking = doc["thinking"]
+    thinking_format = doc["thinking_format"]
     env = {"PI_OFFLINE": "1", "HOME": home}  # no pi startup network calls
     api_key = doc.get("api_key")
     if api_key:
@@ -1257,10 +1361,18 @@ def _local_auth(cred: dict, home: str = _SPRITE_HOME, model_override: str | None
             "set — put reasoning and the thinking-budget compat flag in that file, or reset "
             "the override to use the Settings level"
         )
+    if override is not None and thinking_format == model_provider.THINKING_FORMAT_QWEN:
+        raise ValueError(
+            "the thinking format cannot be applied while a stored models.json override is "
+            "set — put reasoning and the compat thinking-format key in that file, or reset "
+            "the override to use the Settings format"
+        )
     models_json = (
         override
         if override is not None
-        else _synthesized_models_json(base_url, model, doc["context_window"], key_ref, thinking)
+        else _synthesized_models_json(
+            base_url, model, doc["context_window"], key_ref, thinking, thinking_format
+        )
     )
     require_credential_destination(doc, models_json)
     return RunAuth(
@@ -1270,6 +1382,7 @@ def _local_auth(cred: dict, home: str = _SPRITE_HOME, model_override: str | None
         endpoint=base_url,
         model=model,
         thinking=thinking,
+        thinking_format=thinking_format,
     )
 
 
@@ -1291,7 +1404,15 @@ async def _default_or_oldest_local_credential(user_id: UUID) -> dict | None:
 async def get_local_models_json(user_id: UUID) -> dict:
     """The effective models.json for the user's local endpoint: the stored
     override when present, else the synthesized default for the connected
-    endpoint. Returns {models_json: str, stored: bool}."""
+    endpoint. Returns {models_json: str, stored: bool}.
+
+    The synthesized branch renders the same stored keys a turn renders — including
+    the thinking format — so the file Settings shows and the file a turn boots are
+    the same bytes, for every level and not just above `off`. The stored-override
+    branch is unchanged (the override still wins), which is exactly why the override
+    refusals in `_local_auth` govern: the reader must not be able to show a control
+    the wire never carries.
+    """
     cred = await _default_or_oldest_local_credential(user_id)
     if cred is None:
         raise LookupError("local endpoint is not connected")
@@ -1303,7 +1424,12 @@ async def get_local_models_json(user_id: UUID) -> dict:
             stored
             if stored is not None
             else _synthesized_models_json(
-                doc["base_url"], doc["model"], doc["context_window"], key_ref, doc["thinking"]
+                doc["base_url"],
+                doc["model"],
+                doc["context_window"],
+                key_ref,
+                doc["thinking"],
+                doc["thinking_format"],
             )
         ),
         "stored": stored is not None,
@@ -1377,7 +1503,59 @@ async def set_endpoint_thinking(user_id: UUID, credential_id: UUID, thinking: st
             "the override first"
         )
     new_doc = local_endpoint_doc(
-        doc["base_url"], doc["model"], doc["context_window"], doc.get("api_key"), thinking
+        doc["base_url"],
+        doc["model"],
+        doc["context_window"],
+        doc.get("api_key"),
+        thinking,
+        thinking_format=doc["thinking_format"],
+    )
+    await get_pool().execute(
+        "UPDATE user_agent_credentials SET secret_enc = $1 WHERE id = $2",
+        _encrypt(json.dumps(new_doc)),
+        cred["id"],
+    )
+    return new_doc
+
+
+async def set_endpoint_thinking_format(
+    user_id: UUID, credential_id: UUID, thinking_format: str
+) -> dict:
+    """Change one connected endpoint's thinking format, and nothing else about it.
+
+    The format is the owner's stated fact about how this box's off-switch is expressed
+    on the wire, so it is correctable after connect like the level and the window: the
+    doc is rewritten through `local_endpoint_doc` so the value meets the same validator an
+    endpoint meets on connect, and the address, model, key, level and window are copied
+    out of the stored doc instead of accepted from the caller — the control that says how
+    a box is told to stop must not be able to move which box the user is talking about.
+
+    Refused while a verbatim models.json override is stored, unconditionally: the format
+    renders into the synthesized bytes at every level (`model.reasoning` plus the compat
+    thinking-format key), so a format stored beside an override would be a control the
+    wire never carries. Resetting the override, or putting those keys into that file, is
+    the way out.
+
+    Raises LookupError for an id that is not this user's local endpoint (a key provider's
+    row included) and ValueError for a format the validator refuses.
+    """
+    cred = await _get_credential_by_id(user_id, credential_id)
+    if cred is None or cred["provider"] != model_provider.LOCAL.id:
+        raise LookupError("no such local endpoint")
+    doc = _local_credential_doc(cred)
+    if cred.get("models_json") is not None:
+        raise ValueError(
+            "the thinking format cannot be set while a stored models.json override is set "
+            "— put reasoning and the compat thinking-format key in that file, or reset "
+            "the override to use the Settings format"
+        )
+    new_doc = local_endpoint_doc(
+        doc["base_url"],
+        doc["model"],
+        doc["context_window"],
+        doc.get("api_key"),
+        doc["thinking"],
+        thinking_format=thinking_format,
     )
     await get_pool().execute(
         "UPDATE user_agent_credentials SET secret_enc = $1 WHERE id = $2",
@@ -1424,6 +1602,7 @@ async def set_endpoint_context_window(
         context_window,
         doc.get("api_key"),
         doc["thinking"],
+        thinking_format=doc["thinking_format"],
     )
     await get_pool().execute(
         "UPDATE user_agent_credentials SET secret_enc = $1 WHERE id = $2",

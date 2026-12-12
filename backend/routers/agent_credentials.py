@@ -28,6 +28,10 @@ class ConnectRequest(BaseModel):
     # validator gives it no default, because a key provider's connect never reads it and a
     # local connect without it is refused with the validator's own words.
     context_window: int | None = None
+    # Local only, and required for local like the window above: the format the box's
+    # owner states for how its off-switch is expressed on the wire. The validator gives
+    # it no default either — a format is a fact about the box, detected from nothing.
+    thinking_format: str | None = None
     base_url: str | None = (
         None  # local only: OpenAI-compatible endpoint your cloud computer can reach
     )
@@ -52,6 +56,12 @@ class ThinkingRequest(BaseModel):
     thinking: str  # one of the levels the reader reports; the server re-validates it
 
 
+class ThinkingFormatRequest(BaseModel):
+    # One field, re-validated server-side by the same validator connect uses: the
+    # format this box's owner states for how its off-switch is expressed on the wire.
+    thinking_format: str
+
+
 class ContextWindowRequest(BaseModel):
     # One field, re-validated server-side by the validator connect uses.
     context_window: int
@@ -69,6 +79,10 @@ class LocalTestRequest(BaseModel):
     # about to dial, so it needs the number the form is claiming. Omitting a required field
     # already answers 422 here today.
     context_window: int
+    # Required exactly like `context_window`: the pre-save probe validates the same doc
+    # that will be stored, so the form must claim the format too. The probe never dials
+    # with it — it is validated and no further.
+    thinking_format: str
     api_key: str | None = None
 
 
@@ -83,7 +97,8 @@ async def list_credentials(current_user: dict = Depends(get_current_user)):
     `thinking_levels` is the set this deployment's harness accepts, reported rather
     than duplicated in the browser: a level `pi` does not know would be refused at
     the next turn, one session after the user chose it, so only the server that
-    builds the argv gets to say what may be chosen.
+    builds the argv gets to say what may be chosen. `thinking_formats` is reported
+    the same way: the format enum this deployment's validator accepts.
     """
     default_id = await agent_auth.default_credential_id(current_user["id"])
     return {
@@ -95,6 +110,7 @@ async def list_credentials(current_user: dict = Depends(get_current_user)):
         # cannot identify the default.
         "default_credential_id": str(default_id) if default_id is not None else None,
         "thinking_levels": list(model_provider.THINKING_LEVELS),
+        "thinking_formats": list(model_provider.THINKING_FORMATS),
     }
 
 
@@ -109,7 +125,11 @@ async def connect(req: ConnectRequest, current_user: dict = Depends(get_current_
         # so a typo'd URL never enters the list the user trusts.
         try:
             doc = agent_auth.local_endpoint_doc(
-                req.base_url or "", req.model or "", req.context_window, req.api_key
+                req.base_url or "",
+                req.model or "",
+                req.context_window,
+                req.api_key,
+                thinking_format=req.thinking_format,
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -123,7 +143,11 @@ async def connect(req: ConnectRequest, current_user: dict = Depends(get_current_
             "local",
             "endpoint",
             agent_auth.local_endpoint_secret(
-                doc["base_url"], doc["model"], doc["context_window"], doc["api_key"]
+                doc["base_url"],
+                doc["model"],
+                doc["context_window"],
+                doc["api_key"],
+                thinking_format=doc["thinking_format"],
             ),
             name=agent_auth.endpoint_name(doc["base_url"]),
         )
@@ -160,7 +184,11 @@ async def test_local_endpoint(
     """
     try:
         doc = agent_auth.local_endpoint_doc(
-            req.base_url, req.model, req.context_window, req.api_key
+            req.base_url,
+            req.model,
+            req.context_window,
+            req.api_key,
+            thinking_format=req.thinking_format,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -278,6 +306,41 @@ async def put_endpoint_thinking(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"ok": True, "thinking": doc["thinking"]}
+
+
+@router.put("/endpoints/{credential_id}/thinking-format")
+async def put_endpoint_thinking_format(
+    credential_id: UUID,
+    req: ThinkingFormatRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Set the thinking format of exactly one stored endpoint; the next turn on that
+    box renders its provider doc from it and no other box is touched.
+
+    The body carries one field. The address, model, key, level and window are not
+    accepted here — they are copied from the stored doc inside
+    `set_endpoint_thinking_format` — so the control that says HOW a box is told to
+    stop cannot be used to move which box the user is talking about, and cannot
+    store a format the connect validator would refuse.
+
+    Refused (400) while a verbatim models.json override is stored for that endpoint:
+    the format renders into the synthesized bytes at every level, so accepting the
+    pair would let the Settings row claim a stop-thinking control the wire never
+    carries. Resetting the override, or putting those keys into that file, is the way
+    out, and the detail says so.
+
+    An id addresses this user's local endpoints only: a foreign id or a key
+    provider's row reads as 404, never as a credential to edit.
+    """
+    try:
+        doc = await agent_auth.set_endpoint_thinking_format(
+            current_user["id"], credential_id, req.thinking_format
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="no such local endpoint")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "thinking_format": doc["thinking_format"]}
 
 
 @router.put("/endpoints/{credential_id}/context-window")

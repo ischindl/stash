@@ -20,9 +20,13 @@ models.json already declared -- and the assertions here are built to tell those 
       SECOND one, so the stamp proves the lookup is by the row's own model rather than
       `models[0]` -- an override is one file shared by every model it lists, and a row has one
       model;
-    - a row that already carries a window keeps its ciphertext byte-for-byte: resetting a
-      models.json override after the new code shipped re-synthesizes the doc, and re-stamping
-      that row would overwrite a number its owner had already set;
+    - a row that already carries a window is not re-stamped by the window backfill: the proof
+      is taken at that migration's own revision in the chain, where its ciphertext is untouched --
+      a LATER migration (the thinking-format backfill) legitimately rewrites every row lacking
+      its key, so the "never rewritten" proof has to be taken before it runs, and at head the
+      window's VALUE is what proves the skip; an upgrade is quiet for a row whose key is already
+      set, because resetting a models.json override after the new code shipped re-synthesizes
+      the doc and re-stamping that row would overwrite a number its owner had already set;
     - the address, model and key come back equal to what was seeded, a key provider's row is
       untouched, and a database with no local rows is upgraded without the keyring at all;
     - an override whose `contextWindow` cannot be read, whose model list does not name this
@@ -70,6 +74,13 @@ _MIGRATION = import_module(module_for_slug("local_endpoint_context_window"))
 # The window a row with no number of its own is stamped with, read from the migration rather
 # than repeated here -- a literal would let the test and the file drift and both stay green.
 _DEFAULT_WINDOW = _MIGRATION.DEFAULT_SYNTHESIZED_WINDOW_TOKENS
+# What `local_endpoint_thinking_format` stamps for a row whose own effective models.json declared
+# no thinking knob -- the state of every row seeded here. Named through that migration's module
+# for the same reason: a literal would let the test and the file drift and both stay green.
+_FORMAT_BACKFILL_DEFAULT = getattr(
+    import_module(module_for_slug("local_endpoint_thinking_format")),
+    "BACKFILL_STAMPED_FORMAT",
+)
 
 # The world before the window was per-endpoint: three keys, and no window among them.
 _LEGACY_KEYLESS_DOC = {
@@ -252,16 +263,30 @@ async def test_each_row_is_stamped_with_the_window_it_already_declared():
             ]
         )
         before = await _fetch(user)
+        # Upgrade only as far as this migration's own revision first: the window backfill is
+        # what this test is about, and the row that already carries a window must be provably
+        # untouched by IT. A later migration in the chain (the thinking-format backfill)
+        # legitimately rewrites every row lacking its key, so the "never rewritten" proof has
+        # to be taken at this point in the chain, where the window backfill's skip is the only
+        # rewrite that could have happened.
+        _alembic(_MIGRATION.revision)
+        mid = await _fetch(user)
+        assert bytes(mid["box-three"]["secret_enc"]) == bytes(before["box-three"]["secret_enc"])
         _alembic("head")
         after = await _fetch(user)
 
         # A row that was on the synthesized default keeps the number its turns were told, so its
         # next turn is the same request it has always sent: the migration changes the shape of
-        # the record, not the behaviour of the endpoint. And the other three keys come back
-        # equal -- including a key this migration has no business opening.
+        # the record, not the behaviour of the endpoint. And the other keys come back equal --
+        # including the format key 0281 stamps later in the chain, and including a key this
+        # migration has no business opening.
         for name, seeded in (("box-one", _LEGACY_KEYLESS_DOC), ("box-two", _LEGACY_KEYED_DOC)):
             doc = json.loads(_BOX.decrypt(bytes(after[name]["secret_enc"])))
-            assert doc == {**seeded, "context_window": _DEFAULT_WINDOW}, name
+            assert doc == {
+                **seeded,
+                "context_window": _DEFAULT_WINDOW,
+                "thinking_format": _FORMAT_BACKFILL_DEFAULT,
+            }, name
 
         # The override rows arrive with the number inside their OWN file, not with the default
         # and not with each other's. Three rows, three numbers, one code path: this is the
@@ -282,10 +307,15 @@ async def test_each_row_is_stamped_with_the_window_it_already_declared():
             "the stamp took the first model in the file, not the model this row names"
         )
 
-        # A window somebody already set is his, not the backfill's to reset -- and the proof is
-        # that the row was never rewritten at all, not merely that it came out the same.
-        assert json.loads(_BOX.decrypt(bytes(after["box-three"]["secret_enc"]))) == _WINDOW_SET_DOC
-        assert bytes(after["box-three"]["secret_enc"]) == bytes(before["box-three"]["secret_enc"])
+        # A window somebody already set is his, not the backfill's to reset -- the proof that
+        # the window backfill never rewrote the row is taken at the mid-point above; by head a
+        # later migration (the format backfill) has legitimately rewritten the row to add ITS
+        # key, so what survives at head is the value: the window is still the number the owner
+        # set, not the default, and the row now carries the format stamp too.
+        assert json.loads(_BOX.decrypt(bytes(after["box-three"]["secret_enc"]))) == {
+            **_WINDOW_SET_DOC,
+            "thinking_format": _FORMAT_BACKFILL_DEFAULT,
+        }
 
         # The rows that gained a key were rewritten (a random IV means a re-encryption can never
         # equal the original, so what this proves is that the row was written at all) ...
@@ -438,8 +468,9 @@ def test_the_credentials_backfill_asserts_its_doc_exactly_and_so_notices_a_new_k
         "api_key": None,
         "thinking": "off",
         "context_window": _DEFAULT_WINDOW,
+        "thinking_format": _FORMAT_BACKFILL_DEFAULT,
     }
-    # What that file expected before this card: the same dict without the window.
+    # What that file expected before the window card: the same dict without the window.
     before_this_card = {k: v for k, v in shipped.items() if k != "context_window"}
 
     assert shipped == shipped, "the expectation this card extended is the one that holds"

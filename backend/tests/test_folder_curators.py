@@ -74,7 +74,12 @@ async def _connected_box(client: AsyncClient, api_key: str, workspace: dict, mon
     monkeypatch.setattr(agent_auth, "probe_local_endpoint", answering_probe)
     r = await client.post(
         "/api/v1/me/developer/agent-credentials",
-        json={"base_url": BOX, "model": "qwen", "context_window": WINDOW},
+        json={
+            "base_url": BOX,
+            "model": "qwen",
+            "context_window": WINDOW,
+            "thinking_format": "none",
+        },
         headers=_console(api_key, workspace),
     )
     assert r.status_code == 200, r.text
@@ -773,14 +778,18 @@ async def test_folder_curator_pin_and_digest_round_trip(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box-a:11434/v1", "llama", WINDOW),
+        agent_auth.local_endpoint_secret(
+            "http://box-a:11434/v1", "llama", WINDOW, thinking_format="none"
+        ),
         name="box-a",
     )
     box_b = await agent_auth.store_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box-b:11434/v1", "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(
+            "http://box-b:11434/v1", "qwen", WINDOW, thinking_format="none"
+        ),
         name="box-b",
     )
 
@@ -834,7 +843,9 @@ async def test_folder_curator_refuses_dangling_and_foreign_pins(
         other_uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://not-yours:11434/v1", "llama", WINDOW),
+        agent_auth.local_endpoint_secret(
+            "http://not-yours:11434/v1", "llama", WINDOW, thinking_format="none"
+        ),
         name="not-yours",
     )
 
@@ -923,7 +934,9 @@ async def test_an_inherited_curator_resolves_byte_equal_to_the_workspace_curator
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box-one:11434/v1", "llama", WINDOW),
+        agent_auth.local_endpoint_secret(
+            "http://box-one:11434/v1", "llama", WINDOW, thinking_format="none"
+        ),
         name="box-one",
     )
 
@@ -968,7 +981,9 @@ async def test_patching_every_selection_away_returns_a_curator_to_inheritance(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box-one:11434/v1", "llama", WINDOW),
+        agent_auth.local_endpoint_secret(
+            "http://box-one:11434/v1", "llama", WINDOW, thinking_format="none"
+        ),
         name="box-one",
     )
     rozvrh = await _folder(client, key, "Rozvrh")
@@ -1561,7 +1576,9 @@ async def test_the_curators_list_answers_who_answers_a_scoped_lane(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://acct-box.lan:8000/v1", "qwen", 32768),
+        agent_auth.local_endpoint_secret(
+            "http://acct-box.lan:8000/v1", "qwen", 32768, thinking_format="none"
+        ),
         name="acct-box",
     )
     await agent_auth.set_default_local_credential(uid, credential_id)

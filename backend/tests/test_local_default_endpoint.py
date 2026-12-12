@@ -80,14 +80,16 @@ async def _two_boxes(user_id) -> tuple[object, object]:
         user_id,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(QWEN_BOX, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(QWEN_BOX, "qwen", WINDOW, thinking_format="none"),
         name="qwen-box",
     )
     deepseek = await agent_auth.store_credential(
         user_id,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(DEEPSEEK_BOX, "deepseek-v4", WINDOW),
+        agent_auth.local_endpoint_secret(
+            DEEPSEEK_BOX, "deepseek-v4", WINDOW, thinking_format="none"
+        ),
         name="deepseek-box",
     )
     return qwen, deepseek
@@ -274,7 +276,7 @@ async def test_a_dead_flagged_box_refuses_the_curator_lane_naming_the_box(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(dead, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(dead, "qwen", WINDOW, thinking_format="none"),
         name="dead-box",
     )
     await agent_auth.set_default_local_credential(uid, box_id)
@@ -311,7 +313,7 @@ async def test_a_dead_flagged_box_refuses_the_harness_lane_too(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(dead, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(dead, "qwen", WINDOW, thinking_format="none"),
         name="dead-box",
     )
     await agent_auth.set_default_local_credential(uid, box_id)
@@ -527,7 +529,7 @@ async def test_an_unflagged_harness_turn_still_dials_the_oldest_credential(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(QWEN_BOX, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(QWEN_BOX, "qwen", WINDOW, thinking_format="none"),
         name="qwen-box",
     )
     anthropic = await agent_auth.store_credential(
@@ -1019,7 +1021,7 @@ async def test_a_broken_pin_costs_one_lane_not_the_sweep(
         uid2,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(healthy_box, "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(healthy_box, "qwen", WINDOW, thinking_format="none"),
         name="healthy-box",
     )
     await agent_auth.set_default_local_credential(uid2, box2)

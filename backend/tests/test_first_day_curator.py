@@ -49,7 +49,7 @@ def dispatched(monkeypatch):
                 "kind": "endpoint",
                 "secret": (
                     '{"base_url": "http://127.0.0.1:11434/v1", "model": "m", '
-                    '"context_window": 32768, "thinking": "off"}'
+                    '"context_window": 32768, "thinking": "off", "thinking_format": "none"}'
                 ),
             }
         return None

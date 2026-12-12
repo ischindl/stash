@@ -17,6 +17,7 @@ import {
   setDefaultLocalEndpoint,
   setEndpointContextWindow,
   setEndpointThinking,
+  setEndpointThinkingFormat,
   startAgentOAuth,
   type LocalEndpointDoc,
   type LocalProbeResult,
@@ -73,6 +74,10 @@ export default function AgentModelSection() {
   // offered, and never invented here either: the server reports its accepted
   // levels on every answer, so this is a copy of its list and nothing else.
   const [thinkingLevels, setThinkingLevels] = useState<string[]>([]);
+  // The wire formats the server's validator accepts, held from the load for the
+  // same reason: a format the server would refuse is one this form must never
+  // offer, and the list here is a copy of the server's and nothing else.
+  const [thinkingFormats, setThinkingFormats] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -84,6 +89,7 @@ export default function AgentModelSection() {
         setLocal(status.local);
         setDefaultId(status.default_credential_id);
         setThinkingLevels(status.thinking_levels);
+        setThinkingFormats(status.thinking_formats);
         setLoadError(null);
       })
       .catch((e) => {
@@ -121,6 +127,7 @@ export default function AgentModelSection() {
             local={local}
             defaultId={defaultId}
             thinkingLevels={thinkingLevels}
+            thinkingFormats={thinkingFormats}
             onChanged={refresh}
             onDefaulted={setDefaultId}
           />
@@ -389,6 +396,7 @@ function EndpointsPanel({
   local,
   defaultId,
   thinkingLevels,
+  thinkingFormats,
   onChanged,
   onDefaulted,
 }: {
@@ -396,6 +404,7 @@ function EndpointsPanel({
   local: LocalEndpointDoc | null;
   defaultId: string | null;
   thinkingLevels: string[];
+  thinkingFormats: string[];
   onChanged: () => void;
   onDefaulted: (markedId: string | null) => void;
 }) {
@@ -406,6 +415,11 @@ function EndpointsPanel({
   // is rather than silently becoming someone else's default. `parseWindow` decides
   // whether it is a number at all.
   const [contextWindow, setContextWindow] = useState("");
+  // The format this box's owner states for how its off-switch is expressed on the
+  // wire. Deliberately WITHOUT a preselect: it is a fact about the box that nothing
+  // on this machine can detect, so the form refuses until the owner has stated it —
+  // the empty value is "not stated yet", never "none".
+  const [thinkingFormat, setThinkingFormat] = useState("");
   // A test result is only trustworthy while it describes exactly what is in the two
   // fields, so it is kept beside them and dropped whenever they change: the
   // endpoint cannot be stored on the strength of a test it was not served with, and
@@ -414,7 +428,14 @@ function EndpointsPanel({
   // verdict is kept beside the fields it was served with, which is what makes
   // staleness checkable at all.
   const [probed, setProbed] = useState<
-    (ProbeVerdict & { baseUrl: string; apiKey: string; contextWindow: number }) | null
+    (
+      ProbeVerdict & {
+        baseUrl: string;
+        apiKey: string;
+        contextWindow: number;
+        thinkingFormat: string;
+      }
+    ) | null
   >(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -425,11 +446,13 @@ function EndpointsPanel({
     probed !== null &&
     probed.baseUrl === baseUrl.trim() &&
     probed.apiKey === apiKey.trim() &&
-    probed.contextWindow === windowTokens;
+    probed.contextWindow === windowTokens &&
+    probed.thinkingFormat === thinkingFormat;
 
-  // Any edit to the address, the key or the stated size retires the probe result: the
-  // model list and the save button both belong to the endpoint that was actually
-  // tested, and the size typed alongside that test is part of what it was tested with.
+  // Any edit to the address, the key, the stated size or the stated format retires the
+  // probe result: the model list and the save button both belong to the endpoint that
+  // was actually tested, and the facts typed alongside that test are part of what it
+  // was tested with.
   function invalidateProbe() {
     setProbed(null);
     setModel("");
@@ -450,21 +473,27 @@ function EndpointsPanel({
   async function testConnection() {
     const url = baseUrl.trim();
     const key = apiKey.trim();
-    if (windowTokens === null) return;
+    if (windowTokens === null || thinkingFormat === "") return;
     setBusy(true);
     setError(null);
     setProbed(null);
     setModel("");
     try {
       const verdict = probeVerdict(
-        await probeLocalEndpoint(url, windowTokens, key || null, PROBE_ONLY_MODEL),
+        await probeLocalEndpoint(url, windowTokens, thinkingFormat, key || null, PROBE_ONLY_MODEL),
       );
       if (verdict.verdict === "answered-no-models") {
         // Nothing here can act on a box that serves no models — there is no model to
         // pick and nothing to store — so it is not filed as a test result.
         setError(verdict.label);
       } else {
-        setProbed({ ...verdict, baseUrl: url, apiKey: key, contextWindow: windowTokens });
+        setProbed({
+          ...verdict,
+          baseUrl: url,
+          apiKey: key,
+          contextWindow: windowTokens,
+          thinkingFormat,
+        });
         if (verdict.verdict === "reachable") setModel(verdict.models[0]);
       }
     } catch (e) {
@@ -481,10 +510,17 @@ function EndpointsPanel({
     setBusy(true);
     setError(null);
     try {
-      await connectLocalEndpoint(probed.baseUrl, model, probed.contextWindow, probed.apiKey || null);
+      await connectLocalEndpoint(
+        probed.baseUrl,
+        model,
+        probed.contextWindow,
+        probed.thinkingFormat,
+        probed.apiKey || null,
+      );
       setBaseUrl("");
       setApiKey("");
       setContextWindow("");
+      setThinkingFormat("");
       setModel("");
       setProbed(null);
       onChanged();
@@ -538,6 +574,7 @@ function EndpointsPanel({
               keyDoc={local && local.credential_id === endpoint.id ? local : null}
               isDefault={endpoint.id === defaultId}
               thinkingLevels={thinkingLevels}
+              thinkingFormats={thinkingFormats}
               onRemoved={seedDraftAfterRemoval}
               onDefaulted={onDefaulted}
             />
@@ -548,10 +585,11 @@ function EndpointsPanel({
       <div className="mt-4 space-y-2 border-t border-border pt-3">
         <p className="text-[12.5px] text-muted-foreground">
           Tested before it is saved: add the address, say how large a context window that server
-          was configured for, test it, and pick a model from the ones it answers with. This page
-          cannot find the size out by dialing the box — only the config on the machine running
-          it knows that number — and the size we ask that box for on a turn is derived from
-          the number stated here.
+          was configured for, say how that server&apos;s off-switch is expressed on the wire, test it,
+          and pick a model from the ones it answers with. This page cannot find either fact out by
+          dialing the box — only the config on the machine running it knows the size, and only the
+          box&apos;s owner knows which knob its server reads — and the size we ask that box for on a
+          turn is derived from the number stated here.
         </p>
         <div className="flex flex-col gap-2 sm:flex-row">
           <input
@@ -589,10 +627,31 @@ function EndpointsPanel({
             aria-label="Endpoint context window"
             className="w-40 rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-[12.5px] text-foreground"
           />
+          <select
+            value={thinkingFormat}
+            onChange={(e) => {
+              setThinkingFormat(e.target.value);
+              invalidateProbe();
+            }}
+            aria-label="Endpoint thinking format"
+            className="rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-[12.5px] text-foreground"
+          >
+            {/* No preselect: the empty option is "not stated yet", and the test and
+                store buttons stay refused until the owner states it. The options are
+                the server's own list in the server's own order. */}
+            <option value="">thinking format…</option>
+            {thinkingFormats.map((format) => (
+              <option key={format} value={format}>
+                {format}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             onClick={testConnection}
-            disabled={busy || !baseUrl.trim() || windowTokens === null}
+            disabled={
+              busy || !baseUrl.trim() || windowTokens === null || thinkingFormat === ""
+            }
             className="rounded-md border border-border px-3 py-1.5 text-[12.5px] text-foreground hover:bg-raised disabled:opacity-60"
           >
             Test connection
@@ -643,6 +702,7 @@ function EndpointRow({
   keyDoc,
   isDefault,
   thinkingLevels,
+  thinkingFormats,
   onRemoved,
   onDefaulted,
 }: {
@@ -656,6 +716,9 @@ function EndpointRow({
   isDefault: boolean;
   /** The levels this deployment's harness accepts, as the server reported them. */
   thinkingLevels: string[];
+  /** The wire formats this deployment's validator accepts, as the server reported
+   *  them: the row's control offers the server's list and nothing of its own. */
+  thinkingFormats: string[];
   /** Fired only once the server confirms the removal, with the address to leave
    *  behind as the add-form's draft. A refusal fires nothing. */
   onRemoved: (removedBaseUrl: string) => void;
@@ -679,6 +742,12 @@ function EndpointRow({
   const [savedLevel, setSavedLevel] = useState<string | null>(null);
   const storedLevel = savedLevel ?? endpoint.thinking;
   const [draftLevel, setDraftLevel] = useState(endpoint.thinking);
+  // The format follows the level's rule exactly: the load's value is what is stored, a
+  // save replaces it with the server's own answer, and an unsaved draft is re-typed
+  // from the next load rather than left pointing at a format the row never had.
+  const [savedFormat, setSavedFormat] = useState<string | null>(null);
+  const storedFormat = savedFormat ?? endpoint.thinking_format;
+  const [draftFormat, setDraftFormat] = useState(endpoint.thinking_format);
   // The window follows the level's rule exactly: the load's value is what is stored, a
   // save replaces it with the server's own answer, and an unsaved draft is re-typed
   // from the next load rather than left pointing at a size the row never had.
@@ -695,6 +764,8 @@ function EndpointRow({
     setProbed(null);
     setSavedLevel(null);
     setDraftLevel(endpoint.thinking);
+    setSavedFormat(null);
+    setDraftFormat(endpoint.thinking_format);
     setSavedWindow(null);
     setDraftWindow(String(endpoint.context_window));
   }, [endpoint]);
@@ -714,6 +785,23 @@ function EndpointRow({
       setSavedLevel(answer.thinking);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not change the reasoning level");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Save writes the format and nothing else, and the answer is the server's own word
+  // for what it stored. A refused write — the stored models.json override among them —
+  // leaves the draft as typed and puts the server's own sentence under the row, while
+  // the sentence beside the control keeps naming the format the server actually holds.
+  async function saveFormat() {
+    setBusy(true);
+    setError(null);
+    try {
+      const answer = await setEndpointThinkingFormat(endpoint.id, draftFormat);
+      setSavedFormat(answer.thinking_format);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not change the thinking format");
     } finally {
       setBusy(false);
     }
@@ -848,6 +936,14 @@ function EndpointRow({
             draft={draftLevel}
             onDraftChange={setDraftLevel}
             onSave={saveLevel}
+          />
+          <ThinkingFormatControl
+            storedFormat={storedFormat}
+            formats={thinkingFormats}
+            busy={busy}
+            draft={draftFormat}
+            onDraftChange={setDraftFormat}
+            onSave={saveFormat}
           />
           <ContextWindowControl
             storedWindow={storedWindow}
@@ -1005,6 +1101,70 @@ function ThinkingLevelControl({
       <span className="text-[11.5px] text-muted-foreground">
         how much this box may think before it answers; its next turn uses {storedLevel}
       </span>
+    </div>
+  );
+}
+
+/** How one box's off-switch is expressed on the wire: a draft selector plus an explicit
+ *  Save, the same two-step as the level, so nothing is written by a click that only
+ *  moved a control. The options and the current value both come from the server — this
+ *  component never computes what a format means or which formats exist, because the
+ *  box that has to honour them is on the other side of the request.
+ *
+ *  The sentence is where the honesty lives. For `none` it says plainly that no knob is
+ *  declared for this box and that turns send it no thinking instruction at all —
+ *  whether the box thinks is then the box's own template's business, and a reader who
+ *  expects "off" to silence the box must not be left believing the product silences
+ *  it. For `qwen` it names the wire shape the owner stated. */
+function ThinkingFormatControl({
+  storedFormat,
+  formats,
+  busy,
+  draft,
+  onDraftChange,
+  onSave,
+}: {
+  storedFormat: string;
+  formats: string[];
+  busy: boolean;
+  draft: string;
+  onDraftChange: (format: string) => void;
+  onSave: () => Promise<void>;
+}) {
+  const sentence =
+    storedFormat === "none"
+      ? "this box declares no thinking switch: turns send it no thinking instruction, and whether it thinks is its own template's business"
+      : storedFormat === "qwen"
+        ? "this box reads chat_template_kwargs {enable_thinking: ...}; its next turn is worded in that shape"
+        : `how this box is told to stop thinking; its next turn is worded in ${storedFormat}`;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <label className="flex items-center gap-2 text-[12px] text-muted-foreground">
+        Stop-thinking format
+        <select
+          value={draft}
+          onChange={(e) => onDraftChange(e.target.value)}
+          className="rounded-md border border-border bg-surface px-2 py-1 font-mono text-[12px] text-foreground"
+        >
+          {/* The server's own list in the server's own order, with the stored one
+              labelled: a stored format is always one the server accepts, since it
+              refuses a format outside this very list on its way in. */}
+          {formats.map((format) => (
+            <option key={format} value={format}>
+              {format === storedFormat ? `${format} (stored)` : format}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button
+        type="button"
+        onClick={onSave}
+        disabled={busy || draft === storedFormat}
+        className="rounded-md border border-border px-2.5 py-1 text-[12px] text-foreground hover:bg-raised disabled:opacity-60"
+      >
+        Save format
+      </button>
+      <span className="text-[11.5px] text-muted-foreground">{sentence}</span>
     </div>
   );
 }

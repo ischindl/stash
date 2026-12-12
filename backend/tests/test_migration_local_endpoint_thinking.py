@@ -42,6 +42,12 @@ _WINDOW_BACKFILL_DEFAULT = getattr(
     import_module(module_for_slug("local_endpoint_context_window")),
     "DEFAULT_SYNTHESIZED_WINDOW_TOKENS",
 )
+# What `local_endpoint_thinking_format` stamps for a row whose own effective models.json
+# declared no thinking knob. Named through that migration's module for the same reason.
+_FORMAT_BACKFILL_DEFAULT = getattr(
+    import_module(module_for_slug("local_endpoint_thinking_format")),
+    "BACKFILL_STAMPED_FORMAT",
+)
 
 _BASE_URL = os.environ.get(
     "TEST_DATABASE_URL",
@@ -180,15 +186,18 @@ async def _run():
                 ("box-two", _LEGACY_KEYED_DOC),
             ):
                 doc = json.loads(_BOX.decrypt(bytes(by_name[name]["secret_enc"])))
-                # 0275 (`local_endpoint_context_window`) runs later in the same chain and adds one
-                # more key inside this same encrypted doc, so this exact-equality assertion is the
-                # check that notices a key added where a `.get()` would not. The level this
-                # migration stamped is still `off`, and the window is 0275's number for a row with
-                # no override -- read from that migration so the two cannot drift apart.
+                # 0275 (`local_endpoint_context_window`) and 0281 (`local_endpoint_thinking_format`)
+                # run later in the same chain and each adds one more key inside this same encrypted
+                # doc, so this exact-equality assertion is the check that notices a key added where a
+                # `.get()` would not. The level this migration stamped is still `off`, the window is
+                # 0275's number for a row with no override, and the format is 0281's stamp for a row
+                # that declared no knob -- both read from those migrations so the three cannot drift
+                # apart.
                 assert doc == {
                     **seeded,
                     "thinking": "off",
                     "context_window": _WINDOW_BACKFILL_DEFAULT,
+                    "thinking_format": _FORMAT_BACKFILL_DEFAULT,
                 }
 
             # The ciphertext moved for the rows that gained a key (Fernet's random
@@ -202,9 +211,14 @@ async def _run():
 
             # A level somebody chose is his, not the backfill's to reset.
             chosen = json.loads(_BOX.decrypt(bytes(by_name["box-three"]["secret_enc"])))
-            # The chosen level survives; the window 0275 adds to this row is the default it had no
-            # way to state for itself, which is the only thing that changed under it.
-            assert chosen == {**_LEVEL_SET_DOC, "context_window": _WINDOW_BACKFILL_DEFAULT}
+            # The chosen level survives; the window 0275 and the format 0281 add to this row
+            # are the defaults it had no way to state for itself, which is the only thing
+            # that changed under it.
+            assert chosen == {
+                **_LEVEL_SET_DOC,
+                "context_window": _WINDOW_BACKFILL_DEFAULT,
+                "thinking_format": _FORMAT_BACKFILL_DEFAULT,
+            }
         finally:
             await conn.close()
     finally:

@@ -33,6 +33,10 @@ class ConnectLocalRequest(BaseModel):
     base_url: str  # OpenAI-compatible endpoint your cloud computer can reach
     model: str  # the model id on that endpoint
     context_window: int  # required here exactly as it is on the personal connect
+    # Required here exactly as it is on the personal connect: the format the box's
+    # owner states for how its off-switch is expressed on the wire. No default — a
+    # format is a fact about the box, detected from nothing.
+    thinking_format: str
     api_key: str | None = None  # keyless endpoints are common
 
 
@@ -55,7 +59,11 @@ async def connect_local(req: ConnectLocalRequest, scope_user_id: UUID = Depends(
     await _require_active_workspace(scope_user_id)
     try:
         doc = agent_auth.local_endpoint_doc(
-            req.base_url, req.model, req.context_window, req.api_key
+            req.base_url,
+            req.model,
+            req.context_window,
+            req.api_key,
+            thinking_format=req.thinking_format,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -69,7 +77,11 @@ async def connect_local(req: ConnectLocalRequest, scope_user_id: UUID = Depends(
         "local",
         "endpoint",
         agent_auth.local_endpoint_secret(
-            doc["base_url"], doc["model"], doc["context_window"], doc["api_key"]
+            doc["base_url"],
+            doc["model"],
+            doc["context_window"],
+            doc["api_key"],
+            thinking_format=doc["thinking_format"],
         ),
         name=agent_auth.endpoint_name(doc["base_url"]),
     )

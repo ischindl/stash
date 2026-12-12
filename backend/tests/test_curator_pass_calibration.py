@@ -106,7 +106,9 @@ async def test_both_ways_of_naming_the_lane_agree(pool, monkeypatch):
         user_id,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box:8000/v1", "qwen", 32768),
+        agent_auth.local_endpoint_secret(
+            "http://box:8000/v1", "qwen", 32768, thinking_format="none"
+        ),
         name="box",
     )
     agent = {"curator_wiki": None, "user_id": user_id}
@@ -132,13 +134,15 @@ async def test_both_ways_of_naming_the_lane_agree(pool, monkeypatch):
                     # backend holds; otherwise the hosted precedence. The mirror has to
                     # reproduce exactly that.
                     if endpoint:
-                        route = curation.llm.local_route("http://deploy-box:8000/v1", "qwen", None)
+                        route = curation.llm.local_route(
+                            "http://deploy-box:8000/v1", "qwen", None, {}
+                        )
                     elif flagged:
-                        route = curation.llm.local_route("http://box:8000/v1", "qwen", None)
+                        route = curation.llm.local_route("http://box:8000/v1", "qwen", None, {})
                     elif hosted:
                         route = curation.llm.anthropic_route()
                     else:
-                        route = curation.llm.local_route("http://box:8000/v1", "qwen", None)
+                        route = curation.llm.local_route("http://box:8000/v1", "qwen", None, {})
                     assert curator_calibration.key_for(route, agent) == (
                         await curator_calibration.key_from_configuration(agent)
                     ), (

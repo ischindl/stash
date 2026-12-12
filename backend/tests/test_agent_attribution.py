@@ -370,7 +370,9 @@ async def test_a_pinned_provider_turn_carries_the_same_identity(
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://rozvrh-box:11434/v1", "qwen", WINDOW),
+        agent_auth.local_endpoint_secret(
+            "http://rozvrh-box:11434/v1", "qwen", WINDOW, thinking_format="none"
+        ),
         name="rozvrh-box",
     )
     agent_id = await _agent(client, key, AGENT_NAME)

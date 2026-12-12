@@ -40,6 +40,12 @@ _WINDOW_BACKFILL_DEFAULT = getattr(
     import_module(module_for_slug("local_endpoint_context_window")),
     "DEFAULT_SYNTHESIZED_WINDOW_TOKENS",
 )
+# What `local_endpoint_thinking_format` stamps for a row whose own effective models.json declared
+# no thinking knob. Named through that migration's own module, for the same reason.
+_FORMAT_BACKFILL_DEFAULT = getattr(
+    import_module(module_for_slug("local_endpoint_thinking_format")),
+    "BACKFILL_STAMPED_FORMAT",
+)
 
 _BASE_URL = os.environ.get(
     "TEST_DATABASE_URL",
@@ -172,14 +178,17 @@ async def _run():
             # the DATA, asserted below field by field, and what proves nothing else was
             # touched is the key provider's byte-identity.
             assert by_provider["anthropic"]["secret_enc"] == _LEGACY_KEY_SECRET
-            # 0275 (`local_endpoint_context_window`) lands on the same row later in the chain and
-            # adds one more key inside the same encrypted doc, so this exact-equality assertion is
-            # the check that notices it. The window is 0275's own number for a row with no override
-            # -- read from that migration rather than repeated here, so the two cannot drift.
+            # 0275 (`local_endpoint_context_window`) and 0281 (`local_endpoint_thinking_format`)
+            # land on the same row later in the chain and each adds one more key inside the same
+            # encrypted doc, so this exact-equality assertion is the check that notices them. The
+            # window is 0275's own number for a row with no override and the format is 0281's stamp
+            # for a row that declared no knob -- both read from those migrations rather than
+            # repeated here, so the three cannot drift.
             assert json.loads(_BOX_ONE.decrypt(bytes(by_provider["local"]["secret_enc"]))) == {
                 **_LEGACY_DOC,
                 "thinking": "off",
                 "context_window": _WINDOW_BACKFILL_DEFAULT,
+                "thinking_format": _FORMAT_BACKFILL_DEFAULT,
             }
 
             # A second box is now storable.

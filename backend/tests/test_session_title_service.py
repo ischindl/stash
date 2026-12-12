@@ -270,7 +270,9 @@ async def test_a_flagged_owner_is_titled_by_its_own_box(client, pool, monkeypatc
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box.lan:8000/v1", "qwen", 32768),
+        agent_auth.local_endpoint_secret(
+            "http://box.lan:8000/v1", "qwen", 32768, thinking_format="none"
+        ),
         name="box",
     )
     await agent_auth.set_default_local_credential(uid, box_id)
@@ -311,7 +313,9 @@ async def test_a_box_that_replies_instead_of_titling_leaves_the_deterministic_ti
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box.lan:8000/v1", "qwen", 32768),
+        agent_auth.local_endpoint_secret(
+            "http://box.lan:8000/v1", "qwen", 32768, thinking_format="none"
+        ),
         name="box",
     )
     await agent_auth.set_default_local_credential(uid, box_id)
@@ -340,7 +344,9 @@ async def test_an_unflagged_owner_on_a_keyless_box_is_still_unconfigured(client,
         uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box.lan:8000/v1", "qwen", 32768),
+        agent_auth.local_endpoint_secret(
+            "http://box.lan:8000/v1", "qwen", 32768, thinking_format="none"
+        ),
         name="box",
     )
     session_id = await _session_with_a_prompt(pool, uid)
@@ -375,7 +381,9 @@ async def test_the_reconcile_sweep_follows_the_flag_and_never_the_key_alone(
         flagged_uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://box.lan:8000/v1", "qwen", 32768),
+        agent_auth.local_endpoint_secret(
+            "http://box.lan:8000/v1", "qwen", 32768, thinking_format="none"
+        ),
         name="box",
     )
     await agent_auth.set_default_local_credential(flagged_uid, box_id)

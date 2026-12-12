@@ -12,6 +12,7 @@ const connectLocalEndpoint = vi.fn();
 const deleteLocalEndpoint = vi.fn();
 const disconnectAgentCredential = vi.fn();
 const setEndpointThinking = vi.fn();
+const setEndpointThinkingFormat = vi.fn();
 const setEndpointContextWindow = vi.fn();
 const setDefaultLocalEndpoint = vi.fn();
 
@@ -30,18 +31,22 @@ vi.mock("@/lib/api", async (importOriginal) => {
     deleteLocalEndpoint: (...args: unknown[]) => deleteLocalEndpoint(...args),
     disconnectAgentCredential: (...args: unknown[]) => disconnectAgentCredential(...args),
     setEndpointThinking: (...args: unknown[]) => setEndpointThinking(...args),
+    setEndpointThinkingFormat: (...args: unknown[]) => setEndpointThinkingFormat(...args),
     setEndpointContextWindow: (...args: unknown[]) => setEndpointContextWindow(...args),
     setDefaultLocalEndpoint: (...args: unknown[]) => setDefaultLocalEndpoint(...args),
   };
 });
 
 // The two boxes deliberately disagree about size: one fixture number could not tell a
-// per-endpoint window apart from a constant the server happened to echo.
+// per-endpoint window apart from a constant the server happened to echo. Both state the
+// no-knob format: the fixtures are about size and routing, and a format is a fact about
+// the box that only the format-control tests below argue about.
 const FIRST = {
   id: "cred-1",
   name: "box-one",
   base_url: "http://box-one:11434/v1",
   thinking: "off",
+  thinking_format: "none",
   context_window: 32768,
   models: ["llama3.1:8b", "qwen2:7b"],
 };
@@ -50,6 +55,7 @@ const SECOND = {
   name: "box-two",
   base_url: "http://box-two:11434/v1",
   thinking: "off",
+  thinking_format: "none",
   context_window: 245760,
   models: ["gemma3:4b"],
 };
@@ -63,6 +69,7 @@ const DEFAULT_DOC = {
   model: "llama3.1:8b",
   api_key: "sk-local-42",
   thinking: "off",
+  thinking_format: "none",
   context_window: FIRST.context_window,
   credential_id: FIRST.id,
 };
@@ -74,6 +81,7 @@ function status(over: Partial<ModelEndpointsStatus> = {}): ModelEndpointsStatus 
     local: DEFAULT_DOC,
     default_credential_id: null,
     thinking_levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+    thinking_formats: ["none", "qwen"],
     ...over,
   };
 }
@@ -91,16 +99,24 @@ async function removeFirstEndpoint() {
   return within(row!).getByRole("button", { name: "Remove" });
 }
 
-// Every add-flow test in this file types through here, and the window draft is part of
-// the helper rather than an extra step a test can forget: the field is required, so a
-// flow that never states a size cannot reach the button at all, and a test that skipped
-// it would be testing a form the product no longer has.
-async function typeDraft(url: string, key?: string, window = String(FIRST.context_window)) {
+// Every add-flow test in this file types through here, and the window draft and the
+// format pick are part of the helper rather than extra steps a test can forget: both
+// facts are required, so a flow that never states them cannot reach the button at all,
+// and a test that skipped them would be testing a form the product no longer has. The
+// format has NO preselect on the real form, and the helper states it deliberately —
+// the refusal-before-stated tests below are the ones that check the empty state.
+async function typeDraft(
+  url: string,
+  key?: string,
+  window = String(FIRST.context_window),
+  format = "none",
+) {
   fireEvent.change(screen.getByLabelText("Endpoint base URL"), { target: { value: url } });
   if (key !== undefined) {
     fireEvent.change(screen.getByLabelText("Endpoint key"), { target: { value: key } });
   }
   fireEvent.change(screen.getByLabelText("Endpoint context window"), { target: { value: window } });
+  fireEvent.change(screen.getByLabelText("Endpoint thinking format"), { target: { value: format } });
 }
 
 // A test result renders as one line: its leading span names the outcome, and on a
@@ -127,6 +143,7 @@ beforeEach(() => {
   deleteLocalEndpoint.mockResolvedValue({ ok: true, connected: ["local"] });
   disconnectAgentCredential.mockResolvedValue([]);
   setEndpointContextWindow.mockResolvedValue({ ok: true, context_window: 24576 });
+  setEndpointThinkingFormat.mockResolvedValue({ ok: true, thinking_format: "qwen" });
   setDefaultLocalEndpoint.mockImplementation(async (id: string | null) => ({ ok: true, default_credential_id: id }));
 });
 
@@ -182,6 +199,7 @@ describe("AgentModelSection local endpoint list", () => {
         "http://box-three:11434/v1",
         "new-model:1",
         FIRST.context_window,
+        "none",
         "sk-test",
       ),
     );
@@ -254,6 +272,7 @@ describe("AgentModelSection local endpoint list", () => {
     expect(probeLocalEndpoint).toHaveBeenCalledWith(
       "http://box-three:11434/v1",
       FIRST.context_window,
+      "none",
       "sk-test",
       PROBE_ONLY_MODEL,
     );
@@ -332,6 +351,12 @@ describe("AgentModelSection local endpoint list", () => {
 
     fireEvent.change(screen.getByLabelText("Endpoint context window"), {
       target: { value: String(FIRST.context_window) },
+    });
+    // The format is stated again here for the same reason the size is: the seed
+    // carries the address alone, and a format preselected into the draft would be
+    // the product restating a fact the owner has to state.
+    fireEvent.change(screen.getByLabelText("Endpoint thinking format"), {
+      target: { value: "none" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     await screen.findByRole("button", { name: "Add endpoint" });
@@ -845,6 +870,166 @@ describe("AgentModelSection per-endpoint reasoning level", () => {
   });
 });
 
+// The thinking format is the fact STAS-551 added: which wire knob the box's off-switch
+// is expressed in. It is a fact about the box that nothing on this machine can detect,
+// so these pin the ways that fact could be invented on screen: a format shown that the
+// server never reported, a format typed but never sent, a save that looks written but
+// was not, and — the honesty half — a `none` box whose screen must not claim a switch
+// the box does not have.
+describe("AgentModelSection per-endpoint thinking format", () => {
+  function rowOf(name: string): HTMLElement {
+    return screen.getByText(name).closest("li") as HTMLElement;
+  }
+
+  function formatSelect(row: HTMLElement) {
+    return within(row).getByLabelText("Stop-thinking format") as HTMLSelectElement;
+  }
+
+  it("shows the format the server reported for that box, not a computed default", async () => {
+    listModelEndpoints.mockResolvedValue(
+      status({
+        endpoints: [{ ...FIRST, thinking_format: "qwen" }, { ...SECOND, thinking_format: "none" }],
+      }),
+    );
+    renderSection();
+    await screen.findByText("box-one");
+
+    // Each row carries its own box's format: a shared or defaulted value here would
+    // claim a stop switch the other box's next turn does not have.
+    expect(formatSelect(rowOf("box-one")).value).toBe("qwen");
+    expect(formatSelect(rowOf("box-two")).value).toBe("none");
+  });
+
+  it("offers only the formats the server says its validator accepts", async () => {
+    listModelEndpoints.mockResolvedValue(status({ thinking_formats: ["none"] }));
+    renderSection();
+    await screen.findByText("box-one");
+
+    const options = Array.from(formatSelect(rowOf("box-one")).options).map((o) => o.value);
+    expect(options).toEqual(["none"]);
+    // A format the server would refuse is one the browser must never be able to name.
+    expect(options).not.toContain("qwen");
+  });
+
+  it("writes nothing until Save is clicked, then names the box and the format only", async () => {
+    setEndpointThinkingFormat.mockResolvedValue({ ok: true, thinking_format: "qwen" });
+    renderSection();
+    await screen.findByText("box-one");
+    const row = rowOf("box-one");
+
+    fireEvent.change(formatSelect(row), { target: { value: "qwen" } });
+    expect(setEndpointThinkingFormat).not.toHaveBeenCalled();
+
+    fireEvent.click(within(row).getByRole("button", { name: "Save format" }));
+    await waitFor(() =>
+      expect(setEndpointThinkingFormat).toHaveBeenCalledWith("cred-1", "qwen")
+    );
+    // The other box is untouched by a save on this one — the format is per box.
+    expect(setEndpointThinkingFormat.mock.calls.length).toBe(1);
+  });
+
+  it("keeps showing the stored format and the server's own words when the save is refused", async () => {
+    setEndpointThinkingFormat.mockRejectedValue(
+      new ApiError(400, '{"detail":"the thinking format cannot be applied"}'),
+    );
+    renderSection();
+    await screen.findByText("box-one");
+    const row = rowOf("box-one");
+
+    fireEvent.change(formatSelect(row), { target: { value: "qwen" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Save format" }));
+
+    // What the box will actually do stays on screen and it is the server's word: the
+    // sentence under the control still names `none`, the refusal shows verbatim, and
+    // Save stays clickable because the draft and the stored format differ. The draft
+    // keeps what was typed instead of being destroyed by a failed write.
+    await waitFor(() => expect(within(row).getByText(/cannot be applied/)).toBeDefined());
+    expect(within(row).getByText(/declares no thinking switch/)).toBeDefined();
+    expect(
+      within(row).getByRole("button", { name: "Save format" }).hasAttribute("disabled")
+    ).toBe(false);
+  });
+
+  it("says plainly that a none box has no switch, instead of implying one is driven", async () => {
+    renderSection();
+    await screen.findByText("box-one");
+    const row = rowOf("box-one");
+
+    // The honesty sentence: for a `none` box the screen must not claim the product
+    // silences the box — it sends no thinking instruction at all, and whether the box
+    // thinks is the box's own template's business.
+    expect(within(row).getByText(/turns send it no thinking instruction/)).toBeDefined();
+  });
+
+  it("names the wire shape a qwen box reads", async () => {
+    listModelEndpoints.mockResolvedValue(
+      status({ endpoints: [{ ...FIRST, thinking_format: "qwen" }, SECOND] }),
+    );
+    renderSection();
+    await screen.findByText("box-one");
+
+    expect(within(rowOf("box-one")).getByText(/chat_template_kwargs/)).toBeDefined();
+  });
+});
+
+// The add-form's format pick is a required fact with no preselect: the form must refuse
+// to test or store until the owner has stated it, because a format is a fact about the
+// box that nothing here can detect — and a preselected `none` would be the product
+// inventing the owner's assertion for him.
+describe("AgentModelSection add-form format pick", () => {
+  it("refuses to test until a format is stated, and carries the stated one through probe and store", async () => {
+    renderSection();
+    await screen.findByText("box-one");
+
+    // Address and window are in; the format is not stated yet.
+    fireEvent.change(screen.getByLabelText("Endpoint base URL"), {
+      target: { value: "http://box-five:11434/v1" },
+    });
+    fireEvent.change(screen.getByLabelText("Endpoint context window"), {
+      target: { value: String(FIRST.context_window) },
+    });
+    const testButton = screen.getByRole("button", { name: "Test connection" });
+    expect(testButton.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(testButton);
+    expect(probeLocalEndpoint).not.toHaveBeenCalled();
+
+    // Stating the format unlocks the test, and the stated format is what both the
+    // probe and the store carry — the server validates the doc the form states.
+    fireEvent.change(screen.getByLabelText("Endpoint thinking format"), {
+      target: { value: "qwen" },
+    });
+    expect(testButton.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(testButton);
+    await screen.findByRole("button", { name: "Add endpoint" });
+    expect(probeLocalEndpoint).toHaveBeenCalledWith(
+      "http://box-five:11434/v1",
+      FIRST.context_window,
+      "qwen",
+      null,
+      PROBE_ONLY_MODEL
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add endpoint" }));
+    await waitFor(() => expect(connectLocalEndpoint).toHaveBeenCalled());
+    expect(connectLocalEndpoint.mock.calls[0][3]).toBe("qwen");
+  });
+
+  it("retires a test result the moment the stated format changes", async () => {
+    renderSection();
+    await screen.findByText("box-one");
+
+    await typeDraft("http://box-six:11434/v1", undefined, String(FIRST.context_window), "none");
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await screen.findByRole("button", { name: "Add endpoint" });
+
+    fireEvent.change(screen.getByLabelText("Endpoint thinking format"), {
+      target: { value: "qwen" },
+    });
+    expect(screen.queryByRole("button", { name: "Add endpoint" })).toBeNull();
+    expect(connectLocalEndpoint).not.toHaveBeenCalled();
+  });
+});
+
 // The context window is the size the box's owner stated for that one box, and it is the
 // number a turn's output ceiling is derived from. So these pin the three ways the claim
 // could be a lie on screen: a size shown that the server never reported, a size typed but
@@ -884,6 +1069,7 @@ describe("AgentModelSection per-endpoint context window", () => {
     expect(probeLocalEndpoint).toHaveBeenCalledWith(
       "http://box-three:11434/v1",
       4096,
+      "none",
       "sk-test",
       PROBE_ONLY_MODEL,
     );
@@ -891,6 +1077,7 @@ describe("AgentModelSection per-endpoint context window", () => {
       "http://box-three:11434/v1",
       "new-model:1",
       4096,
+      "none",
       "sk-test",
     );
   });
@@ -903,6 +1090,12 @@ describe("AgentModelSection per-endpoint context window", () => {
 
     fireEvent.change(screen.getByLabelText("Endpoint base URL"), {
       target: { value: "http://box-three:11434/v1" },
+    });
+    // The format is stated up front so the only thing this loop varies is the size:
+    // a second required fact left unstated would keep the button disabled for every
+    // draft and prove nothing about the size field.
+    fireEvent.change(screen.getByLabelText("Endpoint thinking format"), {
+      target: { value: "none" },
     });
     // Blank, a fraction, a negative and text are not token counts, and no request leaves
     // for any of them. The floor a real box may have is the server's claim to make, so

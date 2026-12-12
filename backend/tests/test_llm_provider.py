@@ -184,7 +184,7 @@ def _closed_endpoint() -> str:
 async def _complete(box: _Box, **kwargs) -> llm.Turn:
     call = _turn(llm.ModelTier.QUALITY, None, [], [], 1024)
     call.update(kwargs)
-    return await llm.local_route(box.base_url, BOX_MODEL, "box-key").complete(**call)
+    return await llm.local_route(box.base_url, BOX_MODEL, "box-key", {}).complete(**call)
 
 
 @pytest.mark.asyncio
@@ -229,12 +229,49 @@ async def test_the_local_route_asks_the_box_the_chat_question(local_box):
 
 
 @pytest.mark.asyncio
+async def test_the_local_route_merges_the_provider_fragment_into_every_request(local_box):
+    """The curator lane's half of the two renderers: the fragment `agent_auth` decided
+    for the box's stored doc rides in the request body, merged — never substituted for
+    — the request's own fields. The measured shape is the intake's: `qwen` plus `off`
+    renders `chat_template_kwargs {enable_thinking: false}`, and on the founder's box
+    that is the difference between 427-600 reasoning tokens of a 600-token budget with
+    zero useful tokens, and `reasoning_tokens: 0` with 277-326 useful ones.
+
+    The assertion is off a real socket because what the lane promises is bytes: the
+    fragment arrives as the server would read it, beside the model, messages and
+    max_tokens the request already carries."""
+    box = local_box(answers=[_stopped("Curated.")])
+    route = llm.local_route(
+        box.base_url, BOX_MODEL, "box-key", {"chat_template_kwargs": {"enable_thinking": False}}
+    )
+
+    await route.complete(**_turn(llm.ModelTier.QUALITY, None, [], [], 600))
+
+    (request,) = box.requests
+    body = request["body"]
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    # The merge adds the fragment and moves nothing the request already owned.
+    assert body["model"] == BOX_MODEL
+    assert body["max_tokens"] == 600
+    assert body["messages"] == []
+
+
+def test_a_fragment_naming_a_core_field_is_refused_at_the_seam():
+    """A fragment that would overwrite the request's own model, messages, max_tokens or
+    tools is a bug at the seam, not a knob: the merge refuses it by name instead of
+    letting a thinking fragment silently repoint the run or empty its conversation."""
+    for field in ("model", "messages", "max_tokens", "tools"):
+        with pytest.raises(ValueError, match=field):
+            llm.local_route("http://box:8000/v1", BOX_MODEL, None, {field: {"invented": True}})
+
+
+@pytest.mark.asyncio
 async def test_a_keyless_box_is_still_addressed(local_box):
     # Ollama and its friends authenticate nobody on a private network. The dummy
     # bearer is the one codepath, not a branch on whether a secret exists.
     box = local_box(answers=[_stopped("ok")])
 
-    await llm.local_route(box.base_url, BOX_MODEL, None).complete(
+    await llm.local_route(box.base_url, BOX_MODEL, None, {}).complete(
         **_turn(llm.ModelTier.QUALITY, None, [], [], 64)
     )
 
@@ -314,7 +351,7 @@ async def test_a_tool_call_from_the_box_arrives_as_an_anthropic_turn(local_box):
     box = local_box(
         answers=[_called([("call_9", "write_page", asked)]), _stopped("Curated one page.")]
     )
-    route = llm.local_route(box.base_url, BOX_MODEL, "box-key")
+    route = llm.local_route(box.base_url, BOX_MODEL, "box-key", {})
 
     turn = await route.complete(**_turn(llm.ModelTier.QUALITY, None, [], [], 1024))
 
@@ -430,14 +467,20 @@ async def _self_hosted_user(pool) -> UUID:
 
 
 async def _connect_box(
-    user: UUID, box: _Box, model: str = BOX_MODEL, api_key: str | None = "box-key"
+    user: UUID,
+    box: _Box,
+    model: str = BOX_MODEL,
+    api_key: str | None = "box-key",
+    thinking_format: str = "none",
 ) -> UUID:
     """Store the endpoint the console stores it — the same doc and secret form."""
     return await agent_auth.store_credential(
         user,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(box.base_url, model, BOX_WINDOW, api_key),
+        agent_auth.local_endpoint_secret(
+            box.base_url, model, BOX_WINDOW, api_key, thinking_format=thinking_format
+        ),
         agent_auth.endpoint_name(box.base_url),
     )
 
@@ -534,6 +577,28 @@ async def test_the_row_pins_the_endpoint_and_may_override_only_its_model(
     assert pinned.requests[0]["authorization"] == "Bearer key-two", (
         "the row chooses which box; the credential decides how to reach it"
     )
+
+
+@pytest.mark.asyncio
+async def test_the_curator_lane_ships_the_stated_stop_declaration(pool, local_box, monkeypatch):
+    """The seam `account_route` owns: the doc's stated format decides the fragment the
+    curator lane puts on the wire, resolved once per run through the same stored doc
+    the Settings row shows. A qwen box at `off` ships the measured stop declaration —
+    `chat_template_kwargs {enable_thinking: false}`, the one wire shape measured to
+    zero reasoning on the founder's box — and the fragment rides beside the request's
+    own model, messages and max_tokens rather than replacing them."""
+    user = await _self_hosted_user(pool)
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "")
+    box = local_box(answers=[_stopped("Curated.")])
+    await _connect_box(user, box, "qwen", None, thinking_format="qwen")
+
+    route = await curation.require_route(user)
+    turn = await route.complete(**_turn(llm.ModelTier.QUALITY, None, [], [], 600))
+
+    assert turn.text == "Curated."
+    (request,) = box.requests
+    assert request["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert request["body"]["model"] == "qwen", "the merge moves the request's own fields"
 
 
 @pytest.mark.asyncio

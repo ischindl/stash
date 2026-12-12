@@ -222,7 +222,7 @@ async def test_a_dead_flagged_box_is_blamed_on_the_box(
         user_id,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(box, "qwen", 32768),
+        agent_auth.local_endpoint_secret(box, "qwen", 32768, thinking_format="none"),
         name="box-down",
     )
     await agent_auth.set_default_local_credential(user_id, credential_id)
@@ -463,7 +463,9 @@ async def _flagged_scoped_curator(client: AsyncClient) -> tuple[dict, UUID]:
         scope_uid,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret("http://acct-box.lan:9/v1", "qwen", 32768),
+        agent_auth.local_endpoint_secret(
+            "http://acct-box.lan:9/v1", "qwen", 32768, thinking_format="none"
+        ),
         name="acct-box",
     )
     await agent_auth.set_default_local_credential(scope_uid, credential_id)

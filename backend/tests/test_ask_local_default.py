@@ -59,7 +59,9 @@ async def _own_box(user_id, base_url):
         user_id,
         "local",
         "endpoint",
-        agent_auth.local_endpoint_secret(base_url, BOX_MODEL, WINDOW, BOX_KEY),
+        agent_auth.local_endpoint_secret(
+            base_url, BOX_MODEL, WINDOW, BOX_KEY, thinking_format="none"
+        ),
         name="own-box",
     )
 

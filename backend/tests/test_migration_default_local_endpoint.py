@@ -17,6 +17,7 @@ parent revision, walk the chain, assert. The parent is looked up from the graph 
 never remembered, so a renumber cannot move the seed point in silence.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import uuid
 
 import asyncpg
 import pytest
+from cryptography.fernet import Fernet
 
 from backend.tests.migration_ids import down_revision_of_slug
 
@@ -37,10 +39,26 @@ _MIG_URL = _BASE_URL.rsplit("/", 1)[0] + "/" + _MIG_DB
 
 _PREVIOUS_REVISION = down_revision_of_slug("default_local_endpoint")
 
+# The seeded box's secret must be a real encrypted doc: every migration at or after
+# `local_endpoint_thinking_format` (0281) decrypts each local row to stamp the sixth
+# doc key, so garbage bytes here would fail the upgrade this test walks to head.
+_KEY = Fernet.generate_key().decode()
+_BOX = Fernet(_KEY.encode())
+# The doc shape a row carried before 0281: five keys, no thinking_format. 0281 stamps
+# `none` onto it; this test asserts nothing about the doc, only the pointer column.
+_BOX_DOC = {
+    "base_url": "http://box.lan:8000/v1",
+    "model": "qwen2.5:7b",
+    "context_window": 32768,
+    "api_key": None,
+    "thinking": "off",
+}
+
 
 def _alembic(target: str) -> None:
     env = os.environ.copy()
     env["DATABASE_URL"] = _MIG_URL
+    env["INTEGRATIONS_ENCRYPTION_KEY"] = _KEY
     repo_root = os.path.join(os.path.dirname(__file__), "..", "..")
     result = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", target],
@@ -85,7 +103,7 @@ async def _seed_account() -> tuple[uuid.UUID, uuid.UUID]:
         "INSERT INTO user_agent_credentials (user_id, provider, kind, secret_enc, name) "
         "VALUES ($1, 'local', 'endpoint', $2, 'box') RETURNING id",
         user,
-        b"\x90 encrypted endpoint doc",
+        _BOX.encrypt(json.dumps(_BOX_DOC).encode()),
     )
     await conn.close()
     return user, box
