@@ -114,6 +114,12 @@ async def test_a_lane_with_no_drain_pair_keeps_counting_from_its_watermark(clien
         ),
         "read_from": row["curated_through"],
         "draining": False,
+        # The estimate rides the same readout off the same position; its own arithmetic
+        # is pinned in test_curator_drain_estimate.py, and for this lane (every event
+        # behind the watermark) it can only read zeros.
+        "drain_estimate": await curation_service.curator_drain_estimate(
+            uid, row, folder_id=row["curator_folder_id"]
+        ),
     }
 
 
@@ -202,13 +208,16 @@ async def test_the_pending_input_gate_asks_the_one_predicate(client, pool, monke
 
 
 @pytest.mark.asyncio
-async def test_the_backlog_helper_gains_no_keys_and_the_readout_carries_two(client, pool):
-    """The two new keys live on the readout, never on the counter it shares.
+async def test_the_backlog_helper_gains_no_keys_and_the_readout_carries_the_estimate(client, pool):
+    """The display keys live on the readout, never on the counter it shares.
 
     `curator_event_backlog` is also the feed route's backlog, and a caller there
-    names its own position — a `draining` flag computed from a different row would
-    be a lie about a lane the request was never about. Whole-dict assertions across
-    the identity and folder suites hold this shape from the other side.
+    names its own position — a `draining` flag or a projection computed from a different
+    row would be a lie about a lane the request was never about. Whole-dict assertions
+    across the identity and folder suites hold this shape from the other side. The
+    readout carries the backlog's three keys plus `read_from`, `draining`, and
+    `drain_estimate` — the last nullable, because a lane that cannot price itself says
+    so instead of vanishing with the count.
     """
     key, uid = await _register(client)
     row = await _lane(pool, uid, events=2, drain_at=DRAIN, cursor={})
@@ -224,4 +233,5 @@ async def test_the_backlog_helper_gains_no_keys_and_the_readout_carries_two(clie
         "distinct_sessions",
         "read_from",
         "draining",
+        "drain_estimate",
     }

@@ -435,8 +435,11 @@ async def list_scope_curators(
 ):
     """Every curator of this scope — the provisioned pair plus folder-scoped
     ones — with what an operator steers them by: schedule, model pick, current
-    watermark, last outcome, next run, and (for folder curators) how much of
-    their scoped feed is still unread."""
+    watermark, last outcome, next run, the guard that last stopped the row's
+    catch-up chain, and (on every row whose wiki names a real feed) how much of
+    the feed is still unread plus what draining it is projected to cost. A row
+    whose wiki names no feed says so with `backlog_unmeasurable` rather than
+    rendering an absent count as zero."""
     from ..config import settings
     from ..services import agent_auth, agent_service, billing_service
 
@@ -478,10 +481,34 @@ async def list_scope_curators(
             name, wiki_folder_id = folders.get(folder_id, (None, None))
             entry["folder_name"] = name
             entry["wiki_folder_id"] = wiki_folder_id
-            entry["event_backlog"] = await curation_service.curator_readout(
-                scope_user_id, c, folder_id=UUID(folder_id)
-            )
         out.append(entry)
+
+    # The drain control lives on every row, so every row whose wiki names a real feed
+    # carries the readout beside it — a workspace or External owner is no longer handed
+    # a button with no number next to it. A row whose wiki names no feed is skipped BY
+    # NAME, not by catching the ValueError `_feed_conditions` raises for it: such a row
+    # gets neither `event_backlog` nor `drain_estimate` plus a `backlog_unmeasurable`
+    # reason, so the client says "nothing counted for this row" instead of "counted, and
+    # found nothing" — an uncounted feed printed as zero events is the misreading this
+    # whole card is about. The readouts are issued concurrently (one drain estimate is
+    # ~290 ms of DB work at founder scale, and the External lane has no watermark at all,
+    # so a serial per-row walk would multiply the worst read on the board by every
+    # member's curator in a shared account).
+    async def fill_readout(entry: dict, row: dict) -> None:
+        if row["curator_wiki"] not in curation_service.WIKI_VALUES:
+            entry["backlog_unmeasurable"] = (
+                f"wiki {row['curator_wiki']!r} names no feed; nothing was counted for this row"
+            )
+            return
+        entry["event_backlog"] = await curation_service.curator_readout(
+            scope_user_id,
+            row,
+            folder_id=UUID(str(row["curator_folder_id"])) if row["curator_folder_id"] else None,
+        )
+
+    async with asyncio.TaskGroup() as group:
+        for entry, row in zip(out, curators, strict=True):
+            group.create_task(fill_readout(entry, row))
     # Which provider answers a scoped lane right now, and where that answer came from,
     # keyed on the same scope the rows above belong to: the sentence describes the lanes
     # it is rendered beside, so it reads the scope's account, never the viewer's.
@@ -573,6 +600,105 @@ async def delete_scope_curator(
         )
     await agent_service.delete_curator(agent_id)
     return {"ok": True}
+
+
+@router.post("/curators/{agent_id}/drain", status_code=202)
+async def drain_scope_curator(
+    agent_id: UUID,
+    current_user: dict = Depends(get_current_user),
+    scope_user_id: UUID = Depends(get_scope),
+):
+    """Ask this one curator to drain its whole history, now, on every hop.
+
+    One dispatch of the existing task: `run_curator_now(full_history=True)`. The
+    chain it starts is the one the daily cron starts — `_queue_curator_catchup`
+    re-dispatches with `countdown=15` and no cap on the number of passes — so this
+    route adds no scheduler, no beat entry, and no second chain.
+
+    Refusals, in order, each before anything is dispatched:
+
+    1. Unknown or foreign lane -> 404. The same ownership shape the PATCH and
+       DELETE neighbours use. Unlike `delete_scope_curator`, a workspace curator is
+       NOT refused here: the control is on every row, and a scoped or External lane
+       is a legitimate drain target.
+    2. Unrunnable lane -> 402 / 503 with the guard's own sentence. `require_run_auth`
+       calls `require_cross_account_lane` internally, so a flagged account's scoped
+       lane is refused HERE instead of dispatching a task that dies on the same
+       guard inside the worker. A lane with two problems gets the runnability
+       sentence before the allowance one, and neither refusal charges.
+    3. Allowance spent -> 402, the same sentence `recompute_memory` uses. A press
+       costs exactly one charged pass: the passes the chain adds after it dispatch
+       with `metered=False, platform_initiated=True`, which `_chain_permitted` rations.
+    4. Nothing left to read -> 409 quoting the row's own number. The `draining`
+       conjunct is load-bearing: the danger this gate closes is a press that seeds a
+       fresh full-history drain at `DRAIN_BEGINNING` over an empty feed (the run
+       skips `_plan_backlog_drain` precisely for `full_history`, so a caught-up lane
+       re-reads its whole corpus). A lane with a drain already open CANNOT be
+       re-seeded — that dispatch resumes the pair it finds, whose own INFO line says
+       so — so refusing it would strand a lane mid-descent. The number quoted is the
+       folder-aware readout's `distinct_events`, never `has_changes_since` at the
+       watermark: the comment on `recompute_memory`'s gate records exactly that
+       wrong-lane 409 bug, and the refused number must be the number the row shows.
+       Deliberate limit: `_pending_input` (the chain's own finish question) asks a
+       cheaper question with different session/window rules, so a press can in
+       principle be refused by this count while a run would then stop immediately at
+       `guard=no_pending_input`. The UI does not merge the two numbers either.
+
+    What one press sets in motion differs by shape, and the operator reads the answer
+    off the row: a personal lane (every folder curator, since `workspace_for_agent`
+    refuses to scope one) enters the planned-drain branch and is driven onward by the
+    part coordinator with `metered=False` parts and no cron; a personal lane resuming
+    an un-parted pair, and every scoped lane, are driven onward by the catch-up
+    chain's `countdown=15` re-dispatch, which is where the guard tokens get recorded.
+    An idle (`schedule_cron IS NULL`) curator still runs this one pass — the
+    off-guard is keyed on the trigger, not on the schedule — and on the chain shapes
+    its next hop then stops at `guard=curator_off`, now visible on the row rather
+    than only in the log.
+    """
+    from ..config import settings
+    from ..services import (
+        agent_auth,
+        agent_service,
+        billing_service,
+        curation_service,
+        scoped_curation_service,
+    )
+    from ..tasks.agent_schedules import run_curator_now
+
+    curator = await agent_service.get_curator_by_id(agent_id)
+    if curator is None or UUID(str(curator["user_id"])) != scope_user_id:
+        raise HTTPException(status_code=404, detail="curator not found")
+    try:
+        metered = await scoped_curation_service.require_run_auth(curator)
+    except agent_auth.NeedsAuth:
+        raise HTTPException(
+            status_code=402,
+            detail="Connect a Claude, Codex, or OpenRouter key, or a local model, in settings, "
+            "or upgrade to Pro to run the curator.",
+        ) from None
+    except agent_auth.ProviderNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if metered and agent_service.free_allowance_spent(curator):
+        if not await billing_service.is_pro(scope_user_id):
+            raise HTTPException(
+                status_code=402,
+                detail=f"Free accounts get {settings.FREE_CURATOR_RUNS_PER_MONTH} sleep-time "
+                "curator runs per month; Pro is unlimited.",
+            )
+    readout = await curation_service.curator_readout(
+        scope_user_id,
+        curator,
+        folder_id=UUID(str(curator["curator_folder_id"])) if curator["curator_folder_id"] else None,
+    )
+    if readout["distinct_events"] == 0 and not readout["draining"]:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Nothing left to drain: this curator has {readout['distinct_events']} unread "
+            "events and no history drain open. A full-history press on a caught-up lane "
+            "would re-read the whole corpus from the beginning.",
+        )
+    run_curator_now.delay(curator["id"], full_history=True, metered=metered)
+    return {"status": "draining", "agent_id": str(curator["id"])}
 
 
 # --- Folders ---

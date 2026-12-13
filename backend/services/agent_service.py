@@ -46,7 +46,8 @@ _COLUMNS = (
     "curated_through_event_id, drain_through, drain_cursor, "
     "curator_wiki, curator_folder_id, model_id, credential_id, digest_provider, digest_model_id, "
     "turn_timeout_seconds, max_pass_input_chars, "
-    "month_run_count, month_run_anchor, curation_cursor, created_at"
+    "month_run_count, month_run_anchor, curation_cursor, created_at, "
+    "chain_stop_guard, chain_stop_at"
 )
 
 # Two positions live on an agent row, and conflating them is the defect STAS-447
@@ -861,13 +862,26 @@ async def mark_run(agent_id: UUID, metered: bool = True) -> int:
     Also clears last_run_error and stamps the outcome as started. Every path
     after this call must resolve the outcome as ran, failed, or skipped — except
     a dispatch that never acquired the agent's run lock: it owns nothing and
-    writes nothing, and the run in flight resolves the row."""
+    writes nothing, and the run in flight resolves the row.
+
+    This is also the ONE clearing point for the chain-stop guard columns
+    (`chain_stop_guard`, `chain_stop_at`): a pass of this lane is starting here, so
+    the reason a previous chain stopped stops being the current reason. Two
+    consequences are deliberate. A drain press accepted at T keeps showing its old
+    guard until the worker starts the pass — seconds, and not a state to paper over
+    with a second clearing write. And a beat skip (`skipped_no_credential`,
+    `skipped_credits`) reaches `mark_run_skipped`, never `mark_run`, so a lane that
+    was never dispatched keeps showing the reason its chain stopped: the truth, not
+    a stale badge. `resolve_started_runs` is a third non-clearing point, named there.
+    """
     if not metered:
         return await get_pool().fetchval(
             """
             UPDATE agents SET
                 last_run_at = now(),
                 last_run_error = NULL,
+                chain_stop_guard = NULL,
+                chain_stop_at = NULL,
                 last_run_outcome = 'started'
             WHERE id = $1
             RETURNING month_run_count
@@ -879,6 +893,8 @@ async def mark_run(agent_id: UUID, metered: bool = True) -> int:
         UPDATE agents SET
             last_run_at = now(),
             last_run_error = NULL,
+            chain_stop_guard = NULL,
+            chain_stop_at = NULL,
             last_run_outcome = 'started',
             month_run_count = CASE
                 WHEN month_run_anchor = date_trunc('month', now())::date
@@ -1014,6 +1030,10 @@ async def resolve_started_runs(agent_ids: list[UUID], error: str, *, metered: bo
     takes no `cost` argument, which is why the rescuers' call sites did not move
     when the meter arrived: an estimate is not something a caller may assert, so
     this function is its only author.
+
+    It deliberately clears nothing else: resolving `started` to `failed` is not a
+    pass of that lane starting, so the chain-stop guard columns keep the reason the
+    lane's chain last stopped (`mark_run` is the only clearing point).
     """
     rows = await get_pool().fetch(
         f"""
@@ -1045,6 +1065,27 @@ async def resolve_started_runs(agent_ids: list[UUID], error: str, *, metered: bo
             ),
         )
     return flipped
+
+
+async def record_chain_stop(agent_id: UUID, guard: str) -> None:
+    """Stamp the guard token that stopped this lane's catch-up chain, with its time.
+
+    This is the lane's CURRENT decision, not its cost history: one statement, no
+    `RunAccount`, no `agent_run_accounts` row — that table is the cost meter and a
+    guard stop is a decision, not a cost. The token vocabulary belongs to the INFO
+    lines in `tasks.agent_schedules`; every caller records beside a line that already
+    says the same thing, so the row never carries a token the log does not print.
+
+    The single clearing point is `mark_run`: a pass of this lane starting clears both
+    columns there. Do not add a second clearing write anywhere — `mark_run_skipped`
+    and `resolve_started_runs` resolve a tick without a pass starting and
+    deliberately leave these columns alone.
+    """
+    await get_pool().execute(
+        "UPDATE agents SET chain_stop_guard = $2, chain_stop_at = now() WHERE id = $1",
+        agent_id,
+        guard,
+    )
 
 
 class CuratorWatermarkConflict(Exception):

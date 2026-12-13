@@ -413,7 +413,11 @@ Before starting:
   `lane_lock_held`, `needs_auth`, `user_gone` and `slot_absent_or_done`), and a catch-up chain that stops mid-backlog names the condition
   that ended it (`outcome_not_ran`, `no_progress`) — the cost decision is the one guard
   that answers in both places, on the line that also carries `metered=`, `is_pro=` and
-  the verdict. Which lane a pass runs on is never a guard: what a chained pass costs is
+  the verdict. A stop that ends a chain is also written to the row: `chain_stop_guard`
+  carries the token and `chain_stop_at` the instant, written by one place
+  (`record_chain_stop`) and cleared when the next pass actually starts — so a chained
+  lane keeps showing the guard that stopped it until a pass moves — and Settings →
+  Curators states the guard on the row that stopped it. Which lane a pass runs on is never a guard: what a chained pass costs is
   the question, and a lane with no workspace simply answers it as an unmetered one. So
   a decline, a chain that finished, and a crash are three different lines. The one
   command that reads them:
@@ -462,6 +466,29 @@ Before starting:
   A personal turn a human stopped files no row at all: `RunCeilingExceeded` now says who cut
   the run, and the seconds of a feed somebody abandoned are not what a character costs. That
   run still reports `failed`, still alerts, and teaches the price nothing.
+
+* **Draining one lane now, and what the row's number is allowed to promise.** Settings →
+  Curators puts a **Drain now** control on every curator row — workspace, shared-wiki, and
+  every project lane alike. One press is one dispatch of the existing task
+  (`run_curator_now(full_history=True)`), refused in a fixed order before anything is
+  dispatched: an unknown or foreign lane (404), a lane that cannot run (402/503 with the
+  guard's own sentence), a spent allowance (402), and a caught-up lane (409 quoting the
+  row's own unread number — a full-history press on an empty feed would re-read the whole
+  corpus from the beginning). What the press starts is the SAME chain the daily cron
+  starts: the cron only STARTS a chain, and a press does not replace it or run beside it
+  with a scheduler of its own — the passes that follow re-dispatch themselves (the
+  catch-up chain's `countdown=15` hop, or the part coordinator on a planned drain) until
+  a guard ends it. A switched-off lane still runs the one pass, and on the chain shapes
+  its next hop then stops at `guard=curator_off` — now readable on the row, not only in
+  the log.
+  The backlog line beside the button carries a projection: `about N min of reading
+  projected (not a finish time)`. It is priced over the row's own unread range through
+  the grant's own authority (`input_budget`), windowed to 72 hours, and it is display
+  state nothing in the chain reads — the lane is still receiving events while it is
+  read, so the number is what the backlog costs, never when the lane will be caught up.
+  A lane that cannot price itself (no run wall that can buy a pass) says so and keeps
+  its count; a row whose wiki names no feed is skipped by name rather than rendered
+  blank.
 
 * What every run COST, read from the database rather than from the log. The lines above say
   what a pass is doing while it happens, and they only exist for a pass that got somewhere: a

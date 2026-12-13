@@ -11,6 +11,7 @@ const listSessionFolders = vi.fn();
 const patchCurator = vi.fn();
 const createCurator = vi.fn();
 const deleteCurator = vi.fn();
+const drainCuratorHistory = vi.fn();
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
@@ -22,6 +23,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     patchCurator: (...args: unknown[]) => patchCurator(...args),
     createCurator: (...args: unknown[]) => createCurator(...args),
     deleteCurator: (...args: unknown[]) => deleteCurator(...args),
+    drainCuratorHistory: (...args: unknown[]) => drainCuratorHistory(...args),
   };
 });
 
@@ -56,6 +58,10 @@ function curator(over: Partial<Curator>): Curator {
     // allowance overrides this rather than sharing one stand-in across all of them.
     month_run_count: 0,
     month_run_anchor: "2026-09-01",
+    // The guard vocabulary is closed and server-written; a fixture row starts with
+    // no stopped chain, and a test that cares overrides it rather than sharing one.
+    chain_stop_guard: null,
+    chain_stop_at: null,
     ...over,
   };
 }
@@ -124,6 +130,7 @@ const ATLAS = folderCurator({
     // row needs no clause about a drain.
     read_from: "2026-08-01T03:00:00+00:00",
     draining: false,
+    drain_estimate: null,
   },
 });
 // Beanie keeps a stored ceiling from before its lane stopped resolving one: the row
@@ -184,6 +191,7 @@ beforeEach(() => {
   }));
   createCurator.mockResolvedValue(ATLAS);
   deleteCurator.mockResolvedValue({ ok: true });
+  drainCuratorHistory.mockResolvedValue(undefined);
 });
 
 describe("CuratorsSection rows", () => {
@@ -225,6 +233,7 @@ describe("CuratorsSection rows", () => {
             distinct_sessions: 2,
             read_from: "2026-01-05T03:00:00+00:00",
             draining: true,
+            drain_estimate: null,
           },
         }),
         folderCurator({
@@ -238,6 +247,7 @@ describe("CuratorsSection rows", () => {
             distinct_sessions: 2,
             read_from: null,
             draining: false,
+            drain_estimate: null,
           },
         }),
       ]),
@@ -780,5 +790,125 @@ describe("CuratorsSection allowance line", () => {
 
     expect(await screen.findByText("Loading…")).toBeDefined();
     expect(screen.queryByText(/free runs used this month/)).toBeNull();
+  });
+});
+
+describe("CuratorsSection drain control", () => {
+  it("puts the drain control on every row, workspace and scoped alike", async () => {
+    renderSection();
+
+    // The control is on every row: a scoped or External lane is a legitimate drain
+    // target, and the refusals are the row's own answers.
+    for (const name of ["Workspace curator", "Shared-wiki curator", "Project Atlas", "Beanie"]) {
+      const row = await rowNamed(name);
+      expect(within(row).getByRole("button", { name: "Drain now" })).toBeDefined();
+    }
+  });
+
+  it("dispatches one drain and reads the queued note off the row", async () => {
+    listCurators.mockResolvedValue(listResponse([ATLAS]));
+
+    renderSection();
+    const atlas = await rowNamed("Project Atlas");
+    fireEvent.click(within(atlas).getByRole("button", { name: "Drain now" }));
+
+    await waitFor(() => expect(drainCuratorHistory).toHaveBeenCalledWith("cur-a"));
+    expect(await screen.findByText(/Drain queued/)).toBeDefined();
+    // The row refreshes: the backlog and the estimate come back on the list.
+    await waitFor(() => expect(listCurators).toHaveBeenCalledTimes(2));
+  });
+
+  it("renders the server's refusal instead of a silent no-op", async () => {
+    listCurators.mockResolvedValue(listResponse([ATLAS]));
+    drainCuratorHistory.mockRejectedValue(
+      new ApiError(
+        409,
+        "Nothing left to drain: this curator has 0 unread events and no history drain open.",
+      ),
+    );
+
+    renderSection();
+    const atlas = await rowNamed("Project Atlas");
+    fireEvent.click(within(atlas).getByRole("button", { name: "Drain now" }));
+
+    expect(await screen.findByText(/0 unread events/)).toBeDefined();
+    // A refused press never moves the row's dispatch state.
+    expect(listCurators).toHaveBeenCalledTimes(1);
+  });
+
+  it("says which guard stopped the chain on the row that stopped it", async () => {
+    listCurators.mockResolvedValue(
+      listResponse([
+        curator({ id: "cur-stopped", chain_stop_guard: "no_progress", chain_stop_at: "2026-09-08T02:10:00Z" }),
+        curator({ id: "cur-running", curator_wiki: "external", schedule_cron: "0 5 * * *" }),
+      ]),
+    );
+
+    renderSection();
+
+    const stopped = await rowNamed("Workspace curator");
+    expect(
+      within(stopped).getByText(/chain stopped here because the last pass advanced nothing/),
+    ).toBeDefined();
+
+    // A row that never stopped a chain says nothing, and says it on every load.
+    const running = await rowNamed("Shared-wiki curator");
+    expect(within(running).queryByText(/chain stopped here/)).toBeNull();
+  });
+
+  it("says what a switched-off lane costs, and what restores it", async () => {
+    listCurators.mockResolvedValue(
+      listResponse([curator({ id: "cur-off", schedule_cron: null, next_run_at: null })]),
+    );
+
+    renderSection();
+
+    const row = await rowNamed("Workspace curator");
+    expect(within(row).getByText(/switched off/)).toBeDefined();
+    // The button is queried by role: the sentence above also names the lever, and
+    // a text query would match both.
+    expect(within(row).getByRole("button", { name: "Drain now" })).toBeDefined();
+    expect(within(row).getByText(/set a schedule/)).toBeDefined();
+  });
+
+  it("projects the backlog's cost without phrasing it as a finish time", async () => {
+    listCurators.mockResolvedValue(
+      listResponse([
+        folderCurator({
+          id: "cur-priced",
+          name: "Curator: Project Atlas",
+          curator_folder_id: "f-atlas",
+          folder_name: "Project Atlas",
+          event_backlog: {
+            distinct_events: 12,
+            raw_rows: 14,
+            distinct_sessions: 3,
+            read_from: "2026-08-01T03:00:00+00:00",
+            draining: false,
+            drain_estimate: {
+              pending_events: 12,
+              pending_characters: 90000,
+              window_characters: 90000,
+              window_hours: 72,
+              passes_in_window: 3,
+              minutes_per_window: 36,
+              estimated_minutes: 108,
+              window_start: "2026-08-01T03:00:00+00:00",
+              window_end: "2026-08-04T03:00:00+00:00",
+              rate_source: "seed",
+            },
+          },
+        }),
+      ]),
+    );
+
+    renderSection();
+
+    const row = await rowNamed("Project Atlas");
+    expect(
+      within(row).getByText(
+        "12 unread events — about 108 min of reading projected (not a finish time)",
+      ),
+    ).toBeDefined();
   });
 });

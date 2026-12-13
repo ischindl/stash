@@ -6,6 +6,7 @@ import { useConfirm } from "@/components/ConfirmDialog";
 import {
   createCurator,
   deleteCurator,
+  drainCuratorHistory,
   listCurators,
   listModelEndpoints,
   listSessionFolders,
@@ -16,6 +17,7 @@ import {
   type SessionFolder,
 } from "@/lib/api";
 import { curatorAllowanceLine } from "@/lib/curator-allowance";
+import { drainGuardSentence, drainSwitchedOffSentence } from "@/lib/curator-drain";
 
 // A curator made idle has no cron left on its row to restore, so switching its
 // schedule back on installs this one — the same nightly hour the server gives a
@@ -44,8 +46,12 @@ function decodePin(value: string): { credentialId: string | null; modelId: strin
 function describeBacklog(backlog: Curator["event_backlog"]): string | null {
   if (!backlog) return null;
   const count = `${backlog.distinct_events} unread events`;
-  if (backlog.draining) return `${count} during a history drain`;
-  return count;
+  const base = backlog.draining ? `${count} during a history drain` : count;
+  // The estimate is a projection over events past the row's position, labelled as
+  // such: the lane is still receiving while it is read, so it is never a finish time.
+  const minutes = backlog.drain_estimate?.estimated_minutes ?? null;
+  if (minutes === null) return base;
+  return `${base} — about ${minutes} min of reading projected (not a finish time)`;
 }
 
 export default function CuratorsSection() {
@@ -147,6 +153,8 @@ function CuratorRow({
   const [draftCron, setDraftCron] = useState(curator.schedule_cron ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [drainBusy, setDrainBusy] = useState(false);
+  const [drainNote, setDrainNote] = useState<string | null>(null);
 
   const isFolderCurator = curator.curator_folder_id !== null;
   const isIdle = curator.schedule_cron === null;
@@ -161,6 +169,10 @@ function CuratorRow({
   // the wait is not read as a fault to fix.
   const creditsSpent = !isIdle && curator.last_run_outcome === "skipped_credits";
   const backlog = describeBacklog(curator.event_backlog);
+  // The guard that last stopped this lane's chain, and what a switched-off lane
+  // costs: both are the server's facts about this row, phrased once here.
+  const guardSentence = drainGuardSentence(curator);
+  const switchedOffSentence = drainSwitchedOffSentence(curator);
   // The account's ceiling beside this row's own worked-run count, or null when
   // there is nothing to state — an uncapped account, or a lane that has charged
   // nothing at all.
@@ -207,6 +219,23 @@ function CuratorRow({
 
   async function toggleIdle() {
     await save({ schedule_cron: isIdle ? draftCron.trim() || DEFAULT_NIGHTLY_CRON : null });
+  }
+
+  async function drainNow() {
+    setDrainBusy(true);
+    setDrainNote(null);
+    setError(null);
+    try {
+      await drainCuratorHistory(curator.id);
+      setDrainNote("Drain queued. The row will show the backlog it is reading.");
+      onChanged();
+    } catch (e) {
+      // The refusals are the row's own answers: 409 quotes the row's unread number,
+      // 402/503 the guard's sentence. All of them arrive as the error's message.
+      setDrainNote(e instanceof Error ? e.message : "Could not start the drain");
+    } finally {
+      setDrainBusy(false);
+    }
   }
 
   async function remove() {
@@ -265,6 +294,12 @@ function CuratorRow({
               This month’s free runs are used up, so every scheduled run is skipping. The count
               starts again on the first day of next month.
             </p>
+          )}
+          {guardSentence && (
+            <p className="mt-0.5 text-[12.5px] text-muted-foreground">{guardSentence}</p>
+          )}
+          {switchedOffSentence && (
+            <p className="mt-0.5 text-[12.5px] text-muted-foreground">{switchedOffSentence}</p>
           )}
           {isFolderCurator && backlog && (
             <p className="mt-0.5 text-[12.5px] text-muted-foreground">{backlog}</p>
@@ -337,7 +372,20 @@ function CuratorRow({
         {isFolderCurator && (
           <IdleSwitch checked={isIdle} busy={busy} onToggle={toggleIdle} />
         )}
+        {/* The drain control is on EVERY row: a scoped or External lane is a
+            legitimate drain target, and the refusals (404, 402/503, 409) are the
+            row's own answers, read off the note below the controls. */}
+        <button
+          type="button"
+          onClick={drainNow}
+          disabled={busy || drainBusy}
+          className="rounded-md border border-border px-3 py-1.5 text-[12.5px] text-foreground hover:bg-raised disabled:opacity-60"
+        >
+          {drainBusy ? "Draining…" : "Drain now"}
+        </button>
       </div>
+
+      {drainNote && <p className="mt-2 text-[12px] text-muted-foreground">{drainNote}</p>}
 
       {/* One curator's own wall, in seconds. Only a lane whose run resolves a
           ceiling is given that number by the server, and only that row carries the

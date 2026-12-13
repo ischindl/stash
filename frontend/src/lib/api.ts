@@ -2837,6 +2837,13 @@ export type Curator = {
    *  shows its own numerator against a shared denominator. */
   month_run_count: number;
   month_run_anchor: string | null;
+  /** The guard token that last stopped this lane's chain of passes, or null when the
+   *  row has never stopped a chain. Written by exactly one place
+   *  (`record_chain_stop`) over a closed vocabulary — `curator_off`,
+   *  `outcome_not_ran`, `no_progress`, `no_pending_input`, `not_pro` — and cleared
+   *  when the next pass actually starts. `chain_stop_at` is when it stopped. */
+  chain_stop_guard: string | null;
+  chain_stop_at: string | null;
   folder_name?: string | null;
   wiki_folder_id?: string | null;
   event_backlog?: {
@@ -2847,7 +2854,30 @@ export type Curator = {
      *  Required alongside the count for the same reason: no client gets to guess. */
     read_from: string | null;
     draining: boolean;
+    /** What the unread feed costs to drain, in passes and minutes, or null when the
+     *  lane cannot price itself. Display state only: nothing in the chain reads it.
+     *  `estimated_minutes` is what the backlog costs to read — NOT a completion
+     *  time, because the lane is still receiving events while it is read. */
+    drain_estimate: DrainEstimate | null;
   } | null;
+};
+
+/** The drain estimate the readout carries, priced through the grant's own authority
+ *  (`input_budget`). `passes_in_window` is how many passes the window's material
+ *  needs, `minutes_per_window` what one pass's wall costs, and `estimated_minutes`
+ *  what the whole backlog costs — a projection over events past the row's position,
+ *  never a promise about when the lane will be caught up. */
+export type DrainEstimate = {
+  pending_events: number;
+  pending_characters: number;
+  window_characters: number;
+  window_hours: number;
+  passes_in_window: number;
+  minutes_per_window: number;
+  estimated_minutes: number | null;
+  window_start: string | null;
+  window_end: string | null;
+  rate_source: string | null;
 };
 
 /** Who answers a cross-account scoped lane right now, and where that answer came from.
@@ -2883,6 +2913,16 @@ export type CuratorList = {
 
 export async function listCurators(): Promise<CuratorList> {
   return apiFetch<CuratorList>(`${ME}/curators`);
+}
+
+/** Ask one curator to drain its whole history, now, on every hop. The press costs
+ *  exactly one charged pass; the passes the chain adds after it dispatch unmetered.
+ *  The refusals are the row's own answers: 404 an unknown or foreign lane, 402/503 a
+ *  lane that cannot run or whose allowance is spent, 409 a caught-up lane quoting its
+ *  own unread number. On acceptance the row refreshes and reads the backlog off the
+ *  list: the estimate is display state and never rides this response. */
+export async function drainCuratorHistory(agentId: string): Promise<void> {
+  await apiFetch(`${ME}/curators/${agentId}/drain`, { method: "POST" });
 }
 
 /** `folder_id` is a `session_folders.id` — what `listSessionFolders` returns. A

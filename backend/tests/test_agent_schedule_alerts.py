@@ -1014,6 +1014,93 @@ async def test_catchup_passes_are_not_capped(client, pool, monkeypatch, fake_red
     assert passes == 200 and backlog == 0
 
 
+# ---------------------------------------------------------------------------
+# STAS-540: the guard token is a column, and the badge cannot become a scar.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_lane_reads_empty_only_when_a_pass_starts(client, pool):
+    """The clear lives at the moment a pass starts, and nowhere else.
+
+    A guard recorded at T and shown days later because the lane has a different
+    problem would be a wrong statement about why a lane is empty. `mark_run` is the
+    ONE clearing point, so the two statements that resolve a tick WITHOUT a pass of
+    the lane starting deliberately leave the columns alone: a rescue that resolves
+    `started` to `failed`, and a beat skip that never entered a chain. A chain that
+    ran again is never shown as stopped.
+    """
+    user_id = await _register(client)
+    agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
+    await pool.execute(
+        "UPDATE agents SET chain_stop_guard='no_pending_input', chain_stop_at=now() WHERE id=$1",
+        agent["id"],
+    )
+
+    await agent_service.resolve_started_runs([agent["id"]], "swept", metered=False)
+    row = await agent_service.get_agent_by_id(agent["id"])
+    assert row["chain_stop_guard"] == "no_pending_input", "a rescue cleared the guard"
+
+    await agent_service.mark_run_skipped(
+        agent["id"],
+        "credits",
+        cost=agent_run_accounts.RunAccount(lane="personal", wall_seconds=1.0),
+    )
+    row = await agent_service.get_agent_by_id(agent["id"])
+    assert row["chain_stop_guard"] == "no_pending_input", "a beat skip cleared the guard"
+
+    await agent_service.mark_run(agent["id"], metered=False)
+    row = await agent_service.get_agent_by_id(agent["id"])
+    assert row["chain_stop_guard"] is None
+    assert row["chain_stop_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_chain_that_continues_leaves_no_guard_on_the_row(client, pool, monkeypatch):
+    """The continue case of the guard table: a chain that hopped is never stopped.
+
+    Every stop case in `_CHAIN_STOPS` records its token beside its log line; this is
+    the other half of the same contract — the hop records nothing, so a lane that
+    chained onward reads the count alone, with no guard sentence beside it.
+    """
+    from backend.services import billing_service, scoped_curation_service
+
+    user_id = await _register(client)
+    agent = await _make_curator(user_id, curated_hours_ago=72, last_run_error=None)
+    started = datetime.now(UTC)
+    await pool.execute(
+        "UPDATE agents SET curated_through=$2, run_mode='scheduled', last_run_outcome='ran',"
+        " curation_cursor=$3::jsonb WHERE id=$1",
+        agent["id"],
+        started,
+        json.dumps({"since": "unread"}),
+    )
+
+    async def yes(*args, **kwargs):
+        return True
+
+    async def workspace(_agent):
+        return {"id": None}
+
+    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", workspace)
+    monkeypatch.setattr(billing_service, "is_pro", yes)
+    monkeypatch.setattr(agent_schedules, "_pending_input", yes)
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "sk-ant-test-key")
+    queued = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_now, "apply_async", lambda **kw: queued.append(kw)
+    )
+
+    # The carried row is the stale dict the dispatch holds — the same shape the stop
+    # table uses — which is what makes the lane look like it advanced underneath.
+    await agent_schedules._queue_curator_catchup(agent, started)
+
+    assert len(queued) == 1, "the chain did not hop"
+    row = await agent_service.get_agent_by_id(agent["id"])
+    assert row["chain_stop_guard"] is None, "a chain that ran again is shown as stopped"
+    assert row["chain_stop_at"] is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["busy", "failure"])
 async def test_refunds_do_not_change_an_old_month_counter(client, pool, reason):
@@ -1148,6 +1235,11 @@ async def test_a_catch_up_chain_that_stops_names_the_condition_that_stopped_it(
     ]
     assert stopped, f"no INFO line naming guard={case['guard']}: {caplog.text}"
     assert str(agent["id"]) in stopped[0]
+    # The row carries the same token the line printed: the stop is a column now, not
+    # only a log line that rotates away. `chain_stop_at` is stamped beside it.
+    row = await agent_service.get_agent_by_id(agent["id"])
+    assert row["chain_stop_guard"] == case["guard"]
+    assert row["chain_stop_at"] is not None
 
 
 # ---------------------------------------------------------------------------

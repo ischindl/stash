@@ -2379,12 +2379,149 @@ async def oldest_un_read(
     )
 
 
+# The window a drain estimate samples over: the last 72 hours of the lane's own
+# feed, counted on the same collapsed identities the backlog counts, so the rate a
+# row shows is measured over material this lane actually reads.
+DRAIN_ESTIMATE_WINDOW_HOURS = 72
+
+
+async def curator_drain_estimate(
+    owner_user_id: UUID, agent: dict, *, folder_id: UUID | None = None
+) -> dict | None:
+    """What the unread feed of one lane costs to drain, in passes and minutes, or None.
+
+    DISPLAY STATE ONLY. Nothing in the chain reads these keys: the drain route
+    refuses on the backlog's `distinct_events` and never consults this, and no guard,
+    budget, or dispatch decision anywhere reads them. That is why no test has to prove
+    this number is right in order for the drain to be safe.
+
+    ONE query, because two scans of an unbounded feed doubles what a readout adds to
+    the shared DB. It is composed from the same clause builders as
+    `curator_event_backlog`, in the same order and with the same arguments —
+    `_feed_conditions` with the cursor as `instant_bound`, and `row_ahead` per row —
+    over the same `FROM history_events he`, collapsing identities with the backlog's
+    own `GROUP BY {_event_identity("he")}`, so one event shared into three folders
+    counts once and `pending_events` equals the figure the refusal and the row quote.
+
+    Per identity group it selects the group's instant and `min(length(he.content))`:
+    the MINIMUM, which is what `_canonical_rows` charges for — the shortest version is
+    what the model is sent. It deliberately does NOT read the feed through
+    `_canonical_rows` itself: that function is bound to an argument list and an
+    ordered SELECT list, and splicing a second aggregate into that pair would break
+    both its callers to save one scan. Nor is any ambiguity multiplier applied: the
+    collapsed minimum IS the canonical size a pass is charged, so a factor without a
+    measured basis would be a fabricated oracle next to `input_budget`'s own
+    arithmetic.
+
+    The window anchors on the ROW'S OWN position, not on `now()`: `readout_position_of`
+    can return an EVENT's `created_at` — the drain edge of a paused folder lane — and
+    feed events newer than that edge, sitting inside the same clock hour, would then be
+    dropped from a `now()`-anchored window, leaving a silently missing backlog behind a
+    real estimate. Anchoring on the row's position keeps the window the same range the
+    backlog was counted over. A lane carrying an open drain is therefore priced over
+    the whole unread range its press resumes, not from its watermark; a never-curated
+    lane has no instant to anchor, so its window is unbounded and the window figures
+    read the whole backlog.
+
+    The arithmetic goes through the grant's own authority, never a restated rate:
+    `curator_calibration.price` answers SECONDS PER CHARACTER, and
+    `scoped_curation_service.input_budget` owns the invariant `grant x rate <= wall - R`
+    (`R = agent_service.RUN_COMMIT_RESERVE_SECONDS`). A backlog of `characters` is
+    priced as `ceil(characters / grant)` passes of `wall` seconds. `minutes_per_window`
+    and `estimated_minutes` multiply passes by the full wall, and a pass that commits
+    early costs LESS than the wall — so both read HIGH, which is the direction this
+    estimate is allowed to be wrong in.
+
+    THE WINDOW'S EVENT VOLUME IS NOT THE LANE'S REAL INFLOW. `_feed_conditions`
+    counts only events past the watermark, so an event already committed at the
+    instant this function runs is in neither the window nor the backlog. `pending_events`
+    is what has arrived and is unread and `estimated_minutes` is what those events
+    cost; NEITHER IS A COMPLETION TIME, because the lane is still receiving. The
+    sentence is labelled that way in every place it appears — payload, component, and
+    operator doc together — and when it is quoted beside a guard it must be the guard's
+    own position quoted with it, so a projection over events past a stop the row is
+    showing cannot be read as the whole backlog.
+
+    Returns None when the lane cannot price itself: a run wall that cannot buy the
+    cheapest pass plus the commit (`run_wall_seconds` / `input_budget` raise
+    ValueError, the one boundary this function catches). A row that cannot price says
+    so and still gets its count — this is a display aid on a read endpoint, and the
+    readout's never-blank-the-page rule is what keeps one unknown lane from taking the
+    whole Settings section down. An unknown wiki is NOT caught here: `_feed_conditions`
+    raises for it, and the list route skips such rows by name rather than letting a
+    fallback swallow it.
+    """
+    from . import agent_service, curator_calibration, scoped_curation_service
+
+    position = readout_position_of(agent)
+    window_end = (
+        position.at + timedelta(hours=DRAIN_ESTIMATE_WINDOW_HOURS)
+        if position.at is not None
+        else None
+    )
+    pool = get_pool()
+    args: list = [owner_user_id]
+    where = _feed_conditions(
+        agent["curator_wiki"], position, None, args, folder_id, cursor_bound=instant_bound
+    )
+    ahead = row_ahead(args, position, "he.created_at", "he.id")
+    window_pred = ""
+    if window_end is not None:
+        args.append(window_end)
+        window_pred = f" AND created_at < ${len(args)}"
+    row = await pool.fetchrow(
+        f"SELECT count(*) FILTER (WHERE all_ahead{window_pred}) AS window_events, "
+        f"coalesce(sum(chars) FILTER (WHERE all_ahead{window_pred}), 0)::bigint AS window_characters, "
+        f"count(*) FILTER (WHERE all_ahead) AS pending_events, "
+        f"coalesce(sum(chars) FILTER (WHERE all_ahead), 0)::bigint AS pending_characters "
+        f"FROM ( "
+        f"  SELECT bool_and({ahead}) AS all_ahead, "
+        f"  min(he.created_at) AS created_at, "
+        f"  min(length(he.content)) AS chars "
+        f"  FROM history_events he "
+        f"  WHERE {where} "
+        f"  GROUP BY {_event_identity('he')} "
+        f") grouped",
+        *args,
+    )
+    try:
+        key = await curator_calibration.key_from_configuration(agent)
+        seconds_per_character, rate_source = await curator_calibration.price(key)
+        wall = agent_service.run_wall_seconds(agent)
+        grant = scoped_curation_service.input_budget(
+            wall,
+            seconds_per_character,
+            max_chars=scoped_curation_service.max_pass_input_chars(agent),
+        )
+    except ValueError:
+        # The wall cannot buy the cheapest pass plus the commit: the lane cannot price
+        # itself, and a display aid says so instead of raising on a read endpoint.
+        return None
+    window_characters = row["window_characters"]
+    pending_characters = row["pending_characters"]
+    passes_in_window = (window_characters + grant - 1) // grant
+    pending_passes = (pending_characters + grant - 1) // grant
+    return {
+        "window_hours": DRAIN_ESTIMATE_WINDOW_HOURS,
+        "window_start": position.at,
+        "window_end": window_end,
+        "window_events": row["window_events"],
+        "window_characters": window_characters,
+        "passes_in_window": passes_in_window,
+        "minutes_per_window": round(passes_in_window * wall / 60),
+        "pending_events": row["pending_events"],
+        "pending_characters": pending_characters,
+        "estimated_minutes": round(pending_passes * wall / 60),
+        "rate_source": rate_source,
+    }
+
+
 async def curator_readout(
     owner_user_id: UUID, agent: dict, *, folder_id: UUID | None = None
 ) -> dict:
     """What one curator still has to read, counted from the position that is live on it.
 
-    `curator_event_backlog` untouched, plus the two keys that make its answer readable
+    `curator_event_backlog` untouched, plus the keys that make its answer readable
     rather than merely numeric. `read_from` is the instant the count was taken from and
     `draining` says whether that instant belongs to a history drain rather than to the
     nightly watermark. They exist because the backlog alone cannot say WHICH instant it
@@ -2392,13 +2529,25 @@ async def curator_readout(
     number from one position next to an instant from the other, and a client left to pick
     between the two columns would be the second counter this file refuses to have.
 
+    `drain_estimate` is the projection beside the count, or null when the lane cannot
+    price itself. It cannot live on `curator_event_backlog`: that function returns a
+    dict only for a real feed and an estimate that disappears with the backlog cannot
+    explain a zero. Its position comes from the same `readout_position_of` the backlog
+    used, so the two halves of the payload are read off one row at one instant. It is
+    display state only and decides nothing anywhere — see its own docstring.
+
     `read_from` is the datetime itself, so FastAPI serialises it the way it already
-    serialises `curated_through` in the same payload; the two keys are added to an
-    existing route rather than publishing a second numeral to be reconciled.
+    serialises `curated_through` in the same payload; the keys are added to an existing
+    route rather than publishing a second numeral to be reconciled.
     """
     position = readout_position_of(agent)
     backlog = await curator_event_backlog(owner_user_id, agent["curator_wiki"], position, folder_id)
-    return {**backlog, "read_from": position.at, "draining": drain_of(agent) is not None}
+    return {
+        **backlog,
+        "read_from": position.at,
+        "draining": drain_of(agent) is not None,
+        "drain_estimate": await curator_drain_estimate(owner_user_id, agent, folder_id=folder_id),
+    }
 
 
 async def complete_through(

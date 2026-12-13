@@ -1587,3 +1587,367 @@ async def test_the_curators_list_answers_who_answers_a_scoped_lane(
     lane = r.json()["scoped_lane"]
     assert lane["origin"] == "refused"
     assert "SCOPED_MODEL_ENDPOINT" in lane["detail"]
+
+
+# ---------------------------------------------------------------------------
+# STAS-540: the per-curator drain control. One dispatch of the existing task,
+# refused before dispatch in the order the route's docstring names.
+# ---------------------------------------------------------------------------
+
+
+async def _folder_curator(client: AsyncClient, key: str, name: str = "Rozvrh") -> dict:
+    """Create a folder curator through the API and return its row."""
+    folder_id = await _folder(client, key, name)
+    r = await client.post("/api/v1/me/curators", json={"folder_id": folder_id}, headers=_auth(key))
+    assert r.status_code == 201, r.text
+    return r.json()["curator"]
+
+
+@pytest.mark.asyncio
+async def test_drain_route_refuses_before_dispatching_anything(client, pool, monkeypatch):
+    """Every refusal names its cause and dispatches nothing.
+
+    The ordering is the route's contract: a lane with two problems gets the
+    runnability sentence before the allowance one, and neither refusal charges.
+    The unrunnable refusals are the point of the whole route — a flagged account's
+    scoped lane would otherwise accept a press and die inside the worker at
+    `require_cross_account_lane`, the same guard asked here.
+    """
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    dispatched: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_now,
+        "delay",
+        lambda *a, **kw: dispatched.append((a, kw)),
+    )
+
+    # Unknown lane -> 404.
+    r = await client.post(f"/api/v1/me/curators/{uuid4()}/drain", headers=_auth(key))
+    assert r.status_code == 404
+
+    # A lane owned by another scope -> 404, the same shape the PATCH/DELETE use.
+    other_key, other_uid = await _register(client)
+    other_curator = await agent_service.get_or_create_curator(other_uid)
+    r = await client.post(f"/api/v1/me/curators/{other_curator['id']}/drain", headers=_auth(key))
+    assert r.status_code == 404
+
+    # Unrunnable lane: the guard's own sentence, at the guard's own status.
+    async def needs_auth(agent, **kwargs):
+        raise agent_auth.NeedsAuth("no credential answers for this lane")
+
+    async def not_configured(agent, **kwargs):
+        raise agent_auth.ProviderNotConfigured("the pinned endpoint is gone")
+
+    curator = await _folder_curator(client, key)
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", needs_auth)
+    r = await client.post(f"/api/v1/me/curators/{curator['id']}/drain", headers=_auth(key))
+    assert r.status_code == 402
+    assert "Connect a Claude, Codex, or OpenRouter key" in r.json()["detail"]
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", not_configured)
+    r = await client.post(f"/api/v1/me/curators/{curator['id']}/drain", headers=_auth(key))
+    assert r.status_code == 503
+    assert r.json()["detail"] == "the pinned endpoint is gone"
+
+    # Allowance spent -> 402 with the allowance sentence, after the runnability
+    # answer says the run would charge the platform.
+    async def metered(agent, **kwargs):
+        return True
+
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", metered)
+    await pool.execute(
+        "UPDATE agents SET month_run_count = $2,"
+        " month_run_anchor = date_trunc('month', now())::date WHERE id = $1",
+        UUID(curator["id"]),
+        settings.FREE_CURATOR_RUNS_PER_MONTH,
+    )
+    from backend.services import billing_service
+
+    async def not_pro(user_id):
+        return False
+
+    monkeypatch.setattr(billing_service, "is_pro", not_pro)
+    r = await client.post(f"/api/v1/me/curators/{curator['id']}/drain", headers=_auth(key))
+    assert r.status_code == 402
+    assert "sleep-time curator runs per month" in r.json()["detail"]
+
+    # Nothing was dispatched by any refusal above.
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_drain_route_refuses_a_caught_up_lane_quoting_its_zero(client, pool, monkeypatch):
+    """A press on a lane with nothing pending is refused, with the row's own number.
+
+    The danger the gate closes: `_run_curator_locked` skips `_plan_backlog_drain`
+    precisely for `full_history`, so a caught-up lane re-reads its whole corpus
+    from `DRAIN_BEGINNING`. The refused number is the folder-aware readout's
+    `distinct_events` — the number the row shows — never `has_changes_since` at
+    the watermark.
+    """
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    dispatched: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_now,
+        "delay",
+        lambda *a, **kw: dispatched.append((a, kw)),
+    )
+
+    async def unmetered(agent, **kwargs):
+        return False
+
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", unmetered)
+    curator = await _folder_curator(client, key)
+    r = await client.post(f"/api/v1/me/curators/{curator['id']}/drain", headers=_auth(key))
+    assert r.status_code == 409
+    assert "0 unread events" in r.json()["detail"]
+    assert dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_drain_route_accepts_a_lane_with_a_backlog_and_a_drain_in_flight(
+    client, pool, monkeypatch
+):
+    """The two accepted shapes: a backlog to read, and a drain already open.
+
+    The caught-up-but-draining lane is accepted because that press RESUMES the
+    pair it finds instead of seeding a fresh drain — refusing it would strand a
+    lane mid-descent. This is the `draining` conjunct, the clause most likely to
+    be "simplified" away later; the test is why it stays.
+    """
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    dispatched: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_now,
+        "delay",
+        lambda *a, **kw: dispatched.append((a, kw)),
+    )
+
+    async def unmetered(agent, **kwargs):
+        return False
+
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", unmetered)
+
+    # A caught-up lane with an open drain: nothing pending, draining true.
+    curator = await _folder_curator(client, key, "Draining")
+    await pool.execute(
+        'UPDATE agents SET drain_cursor = \'{"partial": {"file:1": 10}}\'::jsonb WHERE id = $1',
+        UUID(curator["id"]),
+    )
+    r = await client.post(f"/api/v1/me/curators/{curator['id']}/drain", headers=_auth(key))
+    assert r.status_code == 202
+    assert r.json() == {"status": "draining", "agent_id": curator["id"]}
+
+    # A lane with a backlog: the accepted press dispatches the existing task with
+    # `full_history=True` and the `metered` answer it resolved, and passes no
+    # `catchup` and no `platform_initiated` — the operator is the trigger.
+    dispatched.clear()
+    folder_id = await _folder(client, key, "Rozvrh")
+    r = await client.post("/api/v1/me/curators", json={"folder_id": folder_id}, headers=_auth(key))
+    assert r.status_code == 201, r.text
+    curator = r.json()["curator"]
+    await _file_session(
+        client, key, uid, pool, f"sess-drain-{uuid4()}", folder_id, "x" * 200, at=BASE
+    )
+    r = await client.post(f"/api/v1/me/curators/{curator['id']}/drain", headers=_auth(key))
+    assert r.status_code == 202
+    assert len(dispatched) == 1
+    ((args, kwargs),) = dispatched
+    assert args == (curator["id"],)
+    assert kwargs == {"full_history": True, "metered": False}
+
+
+@pytest.mark.asyncio
+async def test_every_curator_row_carries_the_readout_and_an_unfeedable_row_says_so(
+    client, pool, monkeypatch
+):
+    """The drain control is on every row, so every countable row carries its number.
+
+    A row whose wiki names no feed (`test_curator_no_credential_signal.py`'s
+    `wiki="team"` shape) is skipped BY NAME: it answers `backlog_unmeasurable` and
+    no `event_backlog`, so the client says "nothing counted for this row" instead
+    of "counted, and found nothing". A widened loop that asked every row's
+    backlog would 500 that whole page at `_feed_conditions`' ValueError.
+    """
+    key, uid = await _register(client)
+    folder_id = await _folder(client, key, "Rozvrh")
+    r = await client.post("/api/v1/me/curators", json={"folder_id": folder_id}, headers=_auth(key))
+    assert r.status_code == 201
+    await _file_session(
+        client, key, uid, pool, f"sess-rows-{uuid4()}", folder_id, "x" * 100, at=BASE
+    )
+    # The landmine row: a curator whose wiki names no feed.
+    await agent_service.get_or_create_curator(uid, wiki="team")
+
+    r = await client.get("/api/v1/me/curators", headers=_auth(key))
+    assert r.status_code == 200
+    rows = {row["id"]: row for row in r.json()["curators"]}
+    counted = rows[next(i for i, row in rows.items() if row["curator_folder_id"])]
+    backlog = counted["event_backlog"]
+    assert backlog is not None
+    assert backlog["distinct_events"] >= 1
+    # The estimate rides the same readout: nullable, but present as a key either way.
+    assert "drain_estimate" in backlog
+    # The workspace row carries the readout too: the control is on every row, and a
+    # scoped or workspace lane is a legitimate drain target.
+    workspace_row = rows[next(i for i, row in rows.items() if row["curator_folder_id"] is None)]
+    assert workspace_row["event_backlog"] is not None
+    uncounted = rows[next(i for i, row in rows.items() if row["curator_wiki"] == "team")]
+    assert "event_backlog" not in uncounted
+    assert uncounted["backlog_unmeasurable"]
+
+
+@pytest.mark.asyncio
+async def test_drain_press_chain_shape_re_dispatches_an_unmetered_catchup_pass(
+    client, pool, sprite_exec, monkeypatch
+):
+    """The chain shape's second hop: `metered=False, platform_initiated=True,
+    catchup=True, countdown=15` — the dispatch `_queue_curator_catchup`'s tail
+    makes, untouched by this card.
+
+    Driven as a personal lane resuming an un-parted serial pair (a folder
+    curator with `drain_through` set and no plan): the pass commits its drain
+    and the chain answers the next hop. The metering split is what the operator's
+    Build list asks about — the press's own dispatch charged nothing after it,
+    because the platform is the trigger for the follow-on.
+    """
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    curator = await _folder_curator(client, key)
+    await pool.execute(
+        "UPDATE agents SET drain_through = $2, drain_cursor = '{}'::jsonb WHERE id = $1",
+        UUID(curator["id"]),
+        BASE,
+    )
+    await _file_session(
+        client,
+        key,
+        uid,
+        pool,
+        f"sess-chain-{uuid4()}",
+        curator["curator_folder_id"],
+        "x" * 200,
+        at=BASE + timedelta(hours=1),
+    )
+
+    async def unmetered(agent, **kwargs):
+        return False
+
+    async def yes(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", unmetered)
+    # The pending-input question is the chain's, not this test's subject: the lane
+    # owes another pass, which is the shape the hop exists for.
+    monkeypatch.setattr(agent_schedules, "_pending_input", yes)
+    hops: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_now, "apply_async", lambda **kw: hops.append(kw)
+    )
+
+    await agent_schedules._run_curator_now(UUID(curator["id"]), full_history=True, metered=False)
+
+    assert len(hops) == 1, f"the chain did not hop: {hops}"
+    assert hops[0]["kwargs"] == {"metered": False, "platform_initiated": True, "catchup": True}
+    assert hops[0]["countdown"] == 15
+
+
+@pytest.mark.asyncio
+async def test_a_switched_off_lane_stops_its_chain_at_curator_off(
+    client, pool, sprite_exec, monkeypatch
+):
+    """The switched-off curator's press still runs its one pass, then stops visibly.
+
+    The off-guard is keyed on the trigger and not on the schedule, so the press's
+    own pass runs (the operator is the trigger), and the chain's next hop then
+    stops at `guard=curator_off` — recorded on the row, which is the whole point
+    of the column: the stop reaches Settings instead of only the worker log.
+    """
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    curator = await _folder_curator(client, key)
+    await pool.execute(
+        "UPDATE agents SET run_mode = 'chat', drain_through = $2,"
+        " drain_cursor = '{}'::jsonb WHERE id = $1",
+        UUID(curator["id"]),
+        BASE,
+    )
+    await _file_session(
+        client,
+        key,
+        uid,
+        pool,
+        f"sess-off-{uuid4()}",
+        curator["curator_folder_id"],
+        "x" * 200,
+        at=BASE + timedelta(hours=1),
+    )
+
+    async def unmetered(agent, **kwargs):
+        return False
+
+    async def yes(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(scoped_curation_service, "require_run_auth", unmetered)
+    monkeypatch.setattr(agent_schedules, "_pending_input", yes)
+    hops: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_now, "apply_async", lambda **kw: hops.append(kw)
+    )
+
+    await agent_schedules._run_curator_now(UUID(curator["id"]), full_history=True, metered=False)
+
+    assert hops == [], "a switched-off lane chained its next pass"
+    row = await agent_service.get_agent_by_id(UUID(curator["id"]))
+    assert row["chain_stop_guard"] == "curator_off"
+    assert row["chain_stop_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_drain_press_planned_shape_dispatches_parts_unmetered(
+    client, pool, sprite_exec, monkeypatch
+):
+    """The planned-drain shape — what a press on a folder curator actually meets.
+
+    A folder curator with no drain pair yet enters the planned-drain branch, and
+    the parts are dispatched by the coordinator with `metered=False` and no beat
+    and no cron: the operator's own `drain part=` lines are this shape. The
+    coordinator reads no `run_mode`, so a switched-off curator's parts keep coming
+    too — correction 3's truth, pinned here instead of the behaviour the plan
+    assumed. No guard token is written on this shape and none may be invented.
+    """
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    curator = await _folder_curator(client, key)
+    await _file_session(
+        client,
+        key,
+        uid,
+        pool,
+        f"sess-parts-{uuid4()}",
+        curator["curator_folder_id"],
+        "x" * 200,
+        at=BASE,
+    )
+    await pool.execute("UPDATE agents SET run_mode = 'chat' WHERE id = $1", UUID(curator["id"]))
+
+    parts: list = []
+    monkeypatch.setattr(
+        agent_schedules.run_curator_part, "apply_async", lambda **kw: parts.append(kw)
+    )
+
+    await agent_schedules._run_curator_now(UUID(curator["id"]), full_history=True, metered=False)
+
+    assert parts, "the coordinator dispatched no part"
+    assert all(kw["kwargs"] == {"metered": False} for kw in parts)
+    row = await agent_service.get_agent_by_id(UUID(curator["id"]))
+    assert row["chain_stop_guard"] is None, "a planned drain wrote a chain guard token"

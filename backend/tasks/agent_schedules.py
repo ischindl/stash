@@ -524,6 +524,7 @@ async def _run_curator_locked(agent, workspace, full_history, metered, catchup, 
             agent_id,
             agent["run_mode"],
         )
+        await agent_service.record_chain_stop(agent_id, "curator_off")
         return
     if catchup:
         # `_chain_permitted` writes its own line for the cost question it answers, so the
@@ -535,6 +536,7 @@ async def _run_curator_locked(agent, workspace, full_history, metered, catchup, 
                 "agent schedule: curator %s declined its catch-up pass guard=no_pending_input",
                 agent_id,
             )
+            await agent_service.record_chain_stop(agent_id, "no_pending_input")
             return
     # The compare-and-set anchor for the watermark is the stored position this run
     # actually loaded — captured BEFORE the drain pair below replaces what the run READS,
@@ -1730,7 +1732,7 @@ async def _chain_permitted(agent: dict, workspace) -> bool:
     decline this predicate makes. The prose is phrased to collide with neither existing
     assertion on log prose (no `not moved`, and it does not begin `curator pass=`).
     """
-    from ..services import billing_service, scoped_curation_service
+    from ..services import agent_service, billing_service, scoped_curation_service
 
     metered = await scoped_curation_service.require_run_auth(agent, workspace=workspace)
     pro = await billing_service.is_pro(UUID(str(agent["user_id"])))
@@ -1746,6 +1748,12 @@ async def _chain_permitted(agent: dict, workspace) -> bool:
             else "declining, this pass would spend what the allowance rations guard=not_pro"
         ),
     )
+    if not allowed:
+        # The row carries the same token the line above just printed: a cost decline
+        # recorded inside the one predicate that answers it covers both callers (the
+        # catch-up chain's cost hop and `_run_curator_locked`'s catchup block) with one
+        # codepath, so the token is never spelled at a call site.
+        await agent_service.record_chain_stop(UUID(str(agent["id"])), "not_pro")
     return allowed
 
 
@@ -1861,6 +1869,7 @@ async def _queue_curator_catchup(
             agent["id"],
             current["run_mode"],
         )
+        await agent_service.record_chain_stop(UUID(str(agent["id"])), "curator_off")
         return
     # A failure ends the chain, except the failure a ceiling causes: that one has
     # completed passes behind it and unread material in front of it.
@@ -1870,6 +1879,7 @@ async def _queue_curator_catchup(
             agent["id"],
             current["last_run_outcome"],
         )
+        await agent_service.record_chain_stop(UUID(str(agent["id"])), "outcome_not_ran")
         return
     # A missing checkpoint is the run that committed no pass, so it is the same stop as a
     # checkpoint that did not move: either way there is no progress to chain onto.
@@ -1877,6 +1887,7 @@ async def _queue_curator_catchup(
         logger.info(
             "agent schedule: curator %s catch-up chain stopped guard=no_progress", agent["id"]
         )
+        await agent_service.record_chain_stop(UUID(str(agent["id"])), "no_progress")
         return
     # What the next pass costs is `_chain_permitted`'s question, and it writes its own
     # line carrying both answers and the decision it made from them.
@@ -1887,6 +1898,7 @@ async def _queue_curator_catchup(
             "agent schedule: curator %s catch-up chain stopped guard=no_pending_input",
             agent["id"],
         )
+        await agent_service.record_chain_stop(UUID(str(agent["id"])), "no_pending_input")
         return
     # Advancing is what a chain always required, and the ceiling case keeps that: the
     # progress gate above refuses a cut run that checkpointed no pass, so a lane that

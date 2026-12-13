@@ -7,6 +7,28 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Added
 
+- Every curator row now says which guard stopped its chain, and every row carries a
+  Drain control with an honest projection of what the unread backlog costs. A stopped
+  chain is no longer only a log line: the guard that ended it — `curator_off`,
+  `outcome_not_ran`, `no_progress`, `no_pending_input`, `not_pro` — is recorded on the
+  row (`chain_stop_guard`/`chain_stop_at`, one writer, cleared when the next pass
+  actually starts), and Settings → Curators states it in plain language on the row that
+  stopped it; a switched-off lane says what that costs and what restores it. Every
+  curator row — workspace, shared-wiki, and every project lane alike — carries a
+  **Drain now** control: one press dispatches the existing full-history task, refused in
+  a fixed order before anything is dispatched (404 unknown or foreign lane, 402/503 a
+  lane that cannot run, 402 a spent allowance, 409 a caught-up lane quoting the row's
+  own unread number). The daily cron only *starts* a chain: the press adds no scheduler,
+  no beat entry, and no second chain — the passes that follow re-dispatch themselves
+  until a guard ends it, and a switched-off lane's next hop then stops at
+  `guard=curator_off`, now readable on the row. The backlog line beside the button
+  carries a projection — "about N min of reading projected (not a finish time)" — priced
+  over the row's own unread range through the grant's own authority, windowed to 72
+  hours, and read by nothing in the chain: the lane is still receiving events while it
+  is read, so the figure is what the backlog costs, never when the lane will be caught
+  up. A lane that cannot price itself says so and keeps its count, and a row whose wiki
+  names no feed is skipped by name rather than rendered blank.
+
 - The two curators that read across accounts now run on a box I name in my own `.env`, or
   they do not run at all. The External-wiki curator and the workspace Memory curator hold
   material mixed across every account, so since STAS-511 an account that marks a default
