@@ -398,6 +398,19 @@ everything before it is captured in git history (`git log`), not here.
 
 ### Fixed
 
+- Two operator passes now exist for the Fusion capture incident, and neither database has been
+  cleaned by this change — the passes are tools, run by an operator. Fusion's capture re-sends
+  the whole transcript every tick until the engine side stops (RUFU-1361), which left the event
+  history holding several copies of every event; `python -m backend.scripts.purge_transcript_copies`
+  is now the re-runnable door over the one purge definition (delegating to the purge migration's
+  own functions, never restating the DELETE), so a database that keeps accumulating copies has a
+  repair that can run twice. The same pusher bound its project key (`fusion-proj_<hash>`) as an
+  External Multiplayer end user, which handed each project the shared-wiki gate its developer
+  never granted and bound the project's sessions to a placeholder customer; `python -m
+  backend.scripts.unbind_pseudo_project_end_users` now releases those bindings and withdraws the
+  inherited gate in one transaction, refuses the whole run while any targeted row still carries a
+  file or source binding, and deletes nothing.
+
 - A first `docker compose up` of the shipped images no longer sits forever at the customer-search index migration. The backend boots with `--workers 2`, and every worker ran `init_db()`; the second worker parked inside a blocking `pg_advisory_lock` statement while the first was building an index with `CREATE INDEX CONCURRENTLY`, which waits for exactly that kind of open transaction — a deadlock with no timeout on either side, hit by every fresh install from `docker-compose.prod.yml`. The migration lock is now taken with `pg_try_advisory_lock` polled on an interval, so a waiting session holds no transaction between polls, and a wait beyond a measured bound raises a `TimeoutError` naming the diagnostic query. The boot topology is unchanged: two workers, `init_db` as migrator, no new container.
 - `stash ls` that the server could not answer in time now ends with an error naming itself.
   Measured on the founder's machine: `GET /api/v1/me/sources/tree` answered in 26.5 s / 26.7 s

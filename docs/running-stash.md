@@ -551,6 +551,37 @@ Before starting:
   fails the whole run before the first write, and every refusal prints one named reason
   (`deleted`, `already-closed`, `no-last-event-at`, `not-quiet`).
 
+* **Re-run the transcript-copy purge, and release the pseudo project end users.** Two more
+  operator passes, both re-runnable and idempotent, both hanging off the same incident: Fusion's
+  capture re-sends the whole transcript every tick, so `history_events` holds several copies of
+  every event until the engine side stops (RUFU-1361), and the same pusher bound its project key
+  (`fusion-proj_<hash>`) as an External Multiplayer end user, handing each project the shared-wiki
+  gate its developer never granted.
+
+  ```bash
+  # the purge door: prints rows before/after/deleted, the survivor mismatch (must be 0),
+  # and the relation size before and after. `--dry-run` counts without deleting.
+  docker compose exec backend python -m backend.scripts.purge_transcript_copies
+  # the end-user release: plan first, then the write
+  docker compose exec backend python -m backend.scripts.unbind_pseudo_project_end_users
+  docker compose exec backend python -m backend.scripts.unbind_pseudo_project_end_users --apply
+  ```
+
+  The purge door delegates: it resolves the purge migration (`purge_replayed_transcript_copies`,
+  STAS-545) by slug and calls the migration's own `purge_copies()`/`survivor_mismatch()`, so the
+  DELETE exists once. While that migration is not in the graph the door refuses and names it
+  rather than doing nothing; the copies keep arriving until RUFU-1361 lands, which is why the
+  door exists at all. It commits per bucket, so a run is interruptible and resumable, and it
+  never runs `VACUUM` or `REINDEX` — both are printed as the operator's decision, because
+  VACUUM's parallel workers died on the founder container's 64 MB `/dev/shm` in the measured
+  attempt. The unbind pass refuses the whole run when any targeted row still carries a `files`
+  or `user_sources` binding (that would leave a half-released identity whose private curator
+  scope still opens), releases the sessions and the `share_wiki` gate in one transaction, and
+  deletes nothing — no row, no folder, no page. The plan's `wiki_folder_id = NULL` is not
+  shipped: the column is `NOT NULL` with a foreign key since 0189 and no pending migration
+  relaxes it, so the pointer stays and is inert after release; nulling it is a schema change and
+  an operator decision for a later card.
+
 ```bash
 docker compose -f docker-compose.prod.yml config --quiet
 docker compose -f docker-compose.prod.yml pull
