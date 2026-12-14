@@ -1314,7 +1314,14 @@ async def advance_drain(
                 f"to {through}: a drain commits where its pass stopped reading, never "
                 "behind it"
             )
-        parts[part_id] = {**slot, "through": through.isoformat(), "cursor": cursor or {}}
+        # A part that moved forward earns its requeue retries back: the cut counter
+        # resets to nothing here, so a cut AFTER a commit is a fresh ladder.
+        parts[part_id] = {
+            **slot,
+            "through": through.isoformat(),
+            "cursor": cursor or {},
+            "cuts": None,
+        }
         new_cursor = {**stored_cursor, "parts": parts}
         derived = drain_derived_through(new_cursor)
         # The column's own fence, standing beside the per-slot one above and answering a
@@ -1611,6 +1618,52 @@ async def release_drain_part_claim(
         agent_id,
         {**stored_cursor, "parts": parts},
     )
+
+
+async def note_drain_part_cut(
+    conn,
+    agent_id: UUID,
+    part_id: str,
+) -> int | None:
+    """Record one wall-cut against an open part slot: hand its claim back, count the cut.
+
+    A part the run wall cut committed nothing, and the claim its dispatch took is what
+    keeps the slot unclaimable for the whole claim horizon — a requeue that leaves the
+    claim standing requeues into a slot that refuses itself. Clearing the claim in the
+    same statement that raises the cut counter is therefore the point of this helper.
+
+    The answer is the slot's NEW cut count, or None when the slot is gone or not
+    `open`: there is no claim of ours to hand back there, and a cut against a slot
+    someone else already closed is not a retry a caller may spend. The caller compares
+    the count against its own ceiling — the part dispatches run unmetered, so no
+    allowance rations them and the endpoint gauge bounds concurrency rather than
+    repetition; without a counted ceiling a part that cannot fit its wall would
+    re-dispatch forever. A part that later commits forward resets the counter (the
+    planned arm of `advance_drain`), so a cut against a part that HAS moved is a fresh
+    ladder, not an inherited debt.
+    """
+    row = await conn.fetchrow("SELECT drain_cursor FROM agents WHERE id = $1 FOR UPDATE", agent_id)
+    if row is None:
+        return None
+    stored_cursor = row["drain_cursor"] or {}
+    parts = stored_cursor.get("parts")
+    if not isinstance(parts, dict):
+        return None
+    slot = parts.get(part_id)
+    if not isinstance(slot, dict) or slot.get("state") != "open":
+        return None
+    cuts = (slot.get("cuts") or 0) + 1
+    parts[part_id] = {
+        **slot,
+        "claim_expires_at": None,
+        "cuts": cuts,
+    }
+    await conn.execute(
+        "UPDATE agents SET drain_cursor = $2::jsonb WHERE id = $1",
+        agent_id,
+        {**stored_cursor, "parts": parts},
+    )
+    return cuts
 
 
 async def mark_drain_part_done(

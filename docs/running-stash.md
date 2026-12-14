@@ -410,7 +410,10 @@ Before starting:
   un-parted run's bracket and a part must not be counted inside it. A pass that spends no turn names the guard
   that refused it with a `guard=` token (`curator_off`, `not_pro`, `no_pending_input`,
   and for a drain part `endpoint_pressure` beside `claim_held`,
-  `lane_lock_held`, `needs_auth`, `user_gone` and `slot_absent_or_done`), and a catch-up chain that stops mid-backlog names the condition
+  `lane_lock_held`, `needs_auth`, `user_gone` and `slot_absent_or_done`), and a part the run wall cuts
+  prints `part_cut_requeue` (its slot claim handed back, the cut counted, the same part re-dispatched
+  unmetered) or `part_cut_ceiling` (the counted ceiling reached, so a part that cannot fit its wall
+  stops repeating and the slot waits for a real dispatch), and a catch-up chain that stops mid-backlog names the condition
   that ended it (`outcome_not_ran`, `no_progress`) — the cost decision is the one guard
   that answers in both places, on the line that also carries `metered=`, `is_pro=` and
   the verdict. A stop that ends a chain is also written to the row: `chain_stop_guard`

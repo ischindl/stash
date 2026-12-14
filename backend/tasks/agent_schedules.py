@@ -43,6 +43,14 @@ logger = logging.getLogger(__name__)
 # smaller of the two would fail a run that is genuinely executing.
 REAP_STRIKE_AGE_SECONDS = celery.conf.task_time_limit
 
+# A wall-cut part requeues itself at most this many times per claim. The requeues run
+# unmetered (`metered=False` since STAS-555), so no allowance rations them and the
+# endpoint gauge bounds concurrency rather than repetition; without this counted bound a
+# part that cannot fit its wall would re-dispatch forever, which is worse than the idle
+# the requeue exists to fix. Two requeues at a 1410 s wall is about 47 minutes of box
+# time per slot per claim, then the slot waits for a real coordinator dispatch.
+MAX_PART_CUT_REQUEUES = 2
+
 
 def _is_due(cron: str, last_run: datetime | None, now: datetime) -> bool:
     """True if a cron tick falls in (last_run, now]. Never fires on the very
@@ -818,25 +826,55 @@ async def _run_curator_part(agent_id: UUID, part_id: str, metered: bool) -> None
     except sprite_agent_service.TurnInProgress:
         logger.info("drain part=%s agent=%s declined guard=lane_lock_held", part_id, agent_id)
     except sprite_agent_service.RunCeilingExceeded:
-        # The wall ended a part that had committed nothing yet, which is exactly the shape
-        # the chain's progress gate was built to stop — unless a SIBLING part committed an
-        # edge since this row was loaded, in which case the day still has bound left and the
-        # unread tail is still owed, and stopping here would cost the lane the rest of its
-        # passes until tomorrow's tick. So the cut part re-enters the ONE chain that already
-        # exists and lets its own progress gate decide: the row handed over is the snapshot
-        # taken before `claim_drain_part` wrote its claim into the cursor, so a bare claim is
-        # not offered to that gate as progress, and a cut that follows no commit anywhere
-        # still halts at `guard=no_progress`. No second chain, ceiling, or cost gate is
-        # invented here: what bounds the day is the same cost answer an un-parted turn
-        # asks, and nothing else was ever counting the passes.
-        await _dispatch_curator_catchup(
-            agent,
-            datetime.now(UTC),
-            workspace=None,
-            after_ceiling=True,
-            drained=True,
-        )
+        # The wall ended a part that had committed nothing yet. The part requeues its OWN
+        # slot — claim handed back, cut counted, bounded by MAX_PART_CUT_REQUEUES — instead
+        # of handing the lane to the catch-up chain: the cut committed nothing, so the
+        # chain's progress gate stops at `guard=no_progress` and the slot would idle until
+        # the next coordinator dispatch. The chain is left exactly as it was for the
+        # un-parted lane, whose progress gate exists to stop paid retries on a pass that
+        # gets nowhere, and a sibling that committed in the same window moved the derived
+        # column for itself — this part resumes from its own slot's committed position
+        # either way. The re-raise stands: the exception is the worker's record of the cut
+        # and `mark_run_failed` has already filed the account.
+        await _requeue_cut_part(agent_id, part_id)
         raise
+
+
+async def _requeue_cut_part(agent_id: UUID, part_id: str) -> None:
+    """Give a wall-cut part its own slot back and dispatch it again, or say why not.
+
+    One transaction notes the cut against the slot — clearing the claim and raising the
+    cut counter in the same statement — and the dispatch, when allowed, is the same
+    unmetered part dispatch the coordinator makes, 15 seconds out like every other
+    chain hop. Both outcomes print with the module's `guard=` convention: `part_cut_requeue`
+    carries the count and the ceiling, `part_cut_ceiling` says the part genuinely does not
+    fit its wall at the current ceiling and the slot waits for a real dispatch — the signal
+    nothing reported before this line existed.
+    """
+    from ..database import get_pool
+    from ..services import agent_service
+
+    async with get_pool().acquire() as conn, conn.transaction():
+        cuts = await agent_service.note_drain_part_cut(conn, agent_id, part_id)
+    if cuts is not None and cuts <= MAX_PART_CUT_REQUEUES:
+        logger.info(
+            "drain part=%s agent=%s guard=part_cut_requeue cuts=%d ceiling=%d",
+            part_id,
+            agent_id,
+            cuts,
+            MAX_PART_CUT_REQUEUES,
+        )
+        run_curator_part.apply_async(
+            args=[str(agent_id), part_id], kwargs={"metered": False}, countdown=15
+        )
+    else:
+        logger.info(
+            "drain part=%s agent=%s guard=part_cut_ceiling cuts=%s ceiling=%d",
+            part_id,
+            agent_id,
+            cuts,
+            MAX_PART_CUT_REQUEUES,
+        )
 
 
 async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, metered: bool) -> None:

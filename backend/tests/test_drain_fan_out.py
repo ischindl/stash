@@ -1737,17 +1737,18 @@ async def test_a_folder_bound_lane_measures_its_folder_and_refuses_the_rest(
 
 
 @pytest.mark.asyncio
-async def test_a_part_the_wall_cuts_hands_its_siblings_commit_to_the_chain(
+async def test_a_part_the_wall_cuts_requeues_its_own_slot_and_never_the_chain(
     client: AsyncClient, pool, monkeypatch, part_env, caplog
 ):
-    """The founder lanes' exact shape, end to end. A part's turn is cut by the row's own
-    wall — it commits nothing — and while that turn was running a SIBLING part committed an
-    edge. The cut part re-enters the chain that already exists, and that chain's progress
-    gate decides on the sibling's edge rather than on the cut's emptiness.
+    """The claim that replaces the chain hand-off, end to end. A part's turn is cut by
+    the row's own wall and commits nothing; the part hands its claim back, counts the
+    cut, and re-dispatches ITSELF as the same unmetered part dispatch — it does not
+    re-enter the catch-up chain, whose progress gate used to stop this shape at
+    `guard=no_progress` and leave the slot idling until the next coordinator dispatch.
 
-    The commit is written from inside the turn on purpose: the race is the subject. A
-    fixture that committed before the dispatch would test the gate, and this test is about
-    a part that has to notice something that happened after it loaded its row.
+    The sibling still commits an edge from inside the cut turn on purpose: the requeue
+    must not depend on the chain's progress answer at all, so a cut beside a sibling
+    that moved looks exactly like a cut beside one that did not.
     """
     import logging
 
@@ -1769,12 +1770,8 @@ async def test_a_part_the_wall_cuts_hands_its_siblings_commit_to_the_chain(
     async def self_funded(*_a, **_k):
         return False
 
-    async def something_left(*_a, **_k):
-        return True
-
     monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", no_workspace)
     monkeypatch.setattr(scoped_curation_service, "require_run_auth", self_funded)
-    monkeypatch.setattr(agent_schedules, "_pending_input", something_left)
 
     committed = curation_service.slot_instant(cursor["parts"][first], "to")
 
@@ -1796,29 +1793,160 @@ async def test_a_part_the_wall_cuts_hands_its_siblings_commit_to_the_chain(
     with pytest.raises(sprite_agent_service.RunCeilingExceeded):
         await agent_schedules._run_curator_part(agent_id, second, metered=False)
 
+    part_dispatches = [
+        (args, kwargs) for args, kwargs in part_env.dispatched if len(args or ()) == 2
+    ]
+    assert part_dispatches, (
+        "a part cut by the wall neither requeued itself nor said why: the slot waited "
+        "for the next coordinator dispatch, which is the idle this card replaces"
+    )
+    args, kwargs = part_dispatches[-1]
+    assert args == [str(agent_id), second], "the requeue dispatched a part other than the cut one"
+    assert kwargs == {"metered": False}, (
+        "the requeued part charged the monthly allowance the coordinator never charges"
+    )
     chains = [
         kwargs for _args, kwargs in part_env.dispatched if kwargs and kwargs.get("catchup") is True
     ]
-    assert len(chains) == 1, (
-        "a part cut by the wall did not re-enter the chain beside a sibling edge that had"
-        " already moved, which is the shape that held all four founder lanes at one pass a day"
+    assert chains == [], (
+        "a wall-cut part re-entered the catch-up chain: the chain's progress gate stops "
+        "the cut on `guard=no_progress`, which is exactly the idle the part-local "
+        "requeue replaces"
     )
-    assert chains[0]["metered"] is False, (
-        "the re-armed pass charged the monthly allowance the chain never charges"
-    )
-    refused = [r.getMessage() for r in caplog.records if "guard=no_progress" in r.getMessage()]
-    assert refused == [], refused
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("guard=part_cut_requeue" in m for m in messages), messages
+    assert not any("guard=no_progress" in m for m in messages), messages
 
-    # AC4 in the same breath as AC3: the chain continued, and the cut part itself still
-    # advanced nothing. The re-arm is a claim about the SIBLING's committed edge, never a
-    # checkpoint for the window that was cut, so that window stays where the wall left it
-    # and a later dispatch resumes it from its own committed position.
     after = await _stored(pool, agent_id)
     cut_slot = after["drain_cursor"]["parts"][second]
+    assert cut_slot["claim_expires_at"] is None, (
+        "the cut part left its claim standing, so its own requeue requeued into a slot "
+        "that refuses itself for the whole claim horizon"
+    )
+    assert cut_slot["cuts"] == 1
     assert curation_service.slot_instant(cut_slot, "through") is None, (
-        "the wall recorded an edge for the part it cut: a cut part commits nothing, so its "
-        "own window must stay uncommitted for the dispatch that resumes it"
+        "the wall recorded an edge for the part it cut: a cut part commits nothing, so "
+        "its own window must stay uncommitted for the dispatch that resumes it"
     )
     assert cut_slot["state"] != "done", (
         "a part the wall cut closed its own slot, which is a cursor move no commit earned"
     )
+    # The sibling's edge is still the sibling's: the requeue is a claim about the cut
+    # part's own slot and never touches an edge another part earned.
+    sibling = after["drain_cursor"]["parts"][first]
+    assert curation_service.slot_instant(sibling, "through") == committed
+
+
+@pytest.mark.asyncio
+async def test_a_cut_hands_back_its_claim_and_redispatches_the_same_part_unmetered(
+    client: AsyncClient, pool, part_env, caplog
+):
+    """The requeue's two halves, measured at the slot: the claim a live dispatch held
+    is handed back in the same statement that counts the cut, and the dispatch that
+    follows is the coordinator's own shape — the same part id, unmetered — so the
+    requeued pass resumes the cut window from its committed position instead of
+    waiting for a coordinator tick to notice the slot."""
+    import logging
+
+    from backend.tasks import agent_schedules
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+
+    async with pool.acquire() as conn, conn.transaction():
+        taken = await agent_service.claim_drain_part(
+            conn, agent_id, first, now=datetime.now(UTC), claim_seconds=600
+        )
+    assert taken, "the fixture slot refused the claim the cut is measured against"
+
+    await agent_schedules._requeue_cut_part(agent_id, first)
+
+    stored = await _stored(pool, agent_id)
+    slot = stored["drain_cursor"]["parts"][first]
+    assert slot["claim_expires_at"] is None, (
+        "the cut left its claim standing: the requeue requeued into a slot that "
+        "refuses itself for the whole claim horizon"
+    )
+    assert slot["cuts"] == 1
+    assert part_env.dispatched == [([str(agent_id), first], {"metered": False})], (
+        "the requeue did not redispatch the cut part itself, unmetered"
+    )
+    assert any("guard=part_cut_requeue" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_cut_at_the_ceiling_prints_the_ceiling_guard_and_dispatches_nothing(
+    client: AsyncClient, pool, part_env, caplog
+):
+    """The bound the counter exists for: part dispatches run unmetered, so no allowance
+    rations them and the endpoint gauge bounds concurrency rather than repetition. A
+    slot whose cuts already stand at the ceiling is not re-dispatched — the requeue of
+    a part that cannot fit its wall would otherwise repeat forever — and the ceiling
+    line is the operator's signal that nothing else reports: this part genuinely does
+    not fit its wall at the current ceiling."""
+    import logging
+
+    from backend.tasks import agent_schedules
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    cursor["parts"][first]["cuts"] = agent_schedules.MAX_PART_CUT_REQUEUES
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+
+    await agent_schedules._requeue_cut_part(agent_id, first)
+
+    assert part_env.dispatched == [], (
+        "a cut at the ceiling was dispatched again: the counter stopped rationing "
+        "repeats and the slot burns the pool forever"
+    )
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("guard=part_cut_ceiling" in m for m in messages), messages
+    stored = await _stored(pool, agent_id)
+    slot = stored["drain_cursor"]["parts"][first]
+    assert slot["cuts"] == agent_schedules.MAX_PART_CUT_REQUEUES + 1, (
+        "the refused cut did not even count itself: the ceiling line would read a "
+        "counter that moved while the slot refused"
+    )
+    assert slot["claim_expires_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_part_that_committed_forward_earns_its_requeues_back(
+    client: AsyncClient, pool, part_env, caplog
+):
+    """The reset half of the ladder: a part that moved forward earns its retries back.
+    A cut AFTER a commit is a fresh ladder, not an inherited debt — the counter resets
+    in the same statement that writes the committed edge, so a lane that alternates
+    commits and cuts is never throttled by cuts it has already earned past."""
+    import logging
+
+    from backend.tasks import agent_schedules
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    cursor["parts"][first]["cuts"] = agent_schedules.MAX_PART_CUT_REQUEUES
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+
+    await _advance(pool, agent_id, OLD, {}, OLD + timedelta(hours=1), {}, part_id=first)
+    stored = await _stored(pool, agent_id)
+    assert stored["drain_cursor"]["parts"][first]["cuts"] is None, (
+        "the commit left the cut counter standing: the next cut inherited a debt it had not earned"
+    )
+
+    await agent_schedules._requeue_cut_part(agent_id, first)
+
+    assert part_env.dispatched == [([str(agent_id), first], {"metered": False})], (
+        "a cut after a commit was refused by the counter the commit had just reset"
+    )
+    stored = await _stored(pool, agent_id)
+    assert stored["drain_cursor"]["parts"][first]["cuts"] == 1
