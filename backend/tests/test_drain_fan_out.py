@@ -1950,3 +1950,172 @@ async def test_a_part_that_committed_forward_earns_its_requeues_back(
     )
     stored = await _stored(pool, agent_id)
     assert stored["drain_cursor"]["parts"][first]["cuts"] == 1
+
+
+# ---------------------------------------------------------------------------
+# The STAS-560 argv bounds: the digest clamp and the compose batch ceiling
+# ---------------------------------------------------------------------------
+
+
+def test_extract_clamp_cuts_at_a_line_boundary_and_says_so(monkeypatch, caplog):
+    """An over-ceiling digest report is cut at the last line boundary at or below
+    the ceiling, and the binding is named out loud in the 556 pattern: agent, raw
+    bytes, ceiling, granted bytes. Silent truncation is the failure this exists to
+    prevent — the operator must be able to find every binding event."""
+    import logging
+
+    from backend.config import settings
+
+    monkeypatch.setattr(settings, "CURATOR_MAX_EXTRACT_CHARS", 1000)
+    caplog.set_level(logging.INFO, logger="backend.services.sprite_agent_service")
+    report = "\n".join(f"line {i}: " + "x" * 60 for i in range(40))
+    raw_bytes = len(report.encode())
+    assert raw_bytes > 1000
+
+    clamped = sprite_agent_service._clamp_extract_report(report, "agent-1")
+
+    assert len(clamped.encode()) <= 1000
+    assert report.startswith(clamped), "the clamp invented content instead of cutting"
+    lines = [r.getMessage() for r in caplog.records if "curator extract clamped" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert "agent-1" in lines[0]
+    assert f"raw_bytes={raw_bytes}" in lines[0]
+    assert "ceiling=1000" in lines[0]
+    assert f"granted_bytes={len(clamped.encode())}" in lines[0]
+
+
+def test_extract_clamp_passes_a_report_under_the_ceiling_through_byte_identical(monkeypatch):
+    """The clamp is a bounded grant, not a rewrite: a report that fits keeps every
+    byte it was given."""
+    from backend.config import settings
+
+    monkeypatch.setattr(settings, "CURATOR_MAX_EXTRACT_CHARS", 8192)
+    report = "small report\nsecond line\n"
+    assert sprite_agent_service._clamp_extract_report(report, "agent-1") == report
+
+
+def test_a_clamped_report_still_feeds_the_curator_prompt(monkeypatch):
+    """The clamped report is the write phase's work set: whatever the clamp hands
+    back must render into the writer's prompt without error."""
+    from backend.config import settings
+    from backend.services import prompts
+
+    monkeypatch.setattr(settings, "CURATOR_MAX_EXTRACT_CHARS", 200)
+    report = "\n".join(f"line {i}: " + "y" * 50 for i in range(20))
+    clamped = sprite_agent_service._clamp_extract_report(report, "agent-1")
+    message = prompts.render_curator_prompt(
+        "memfolder", "2020-01-01T00:00:00+00:00", extracts=clamped
+    )
+    assert clamped in message
+
+
+@pytest.mark.asyncio
+async def test_a_part_run_clamps_an_oversized_digest_report_before_the_page(
+    client: AsyncClient, pool, monkeypatch, part_env, caplog
+):
+    """The clamp sits at the single exit of run_digest_phase, which the part path
+    runs through: a digest model that ignores 'under 700 words' lands a bounded
+    report on the page, never the raw oversized one."""
+    import logging
+
+    from backend.config import settings
+    from backend.tasks import agent_schedules
+
+    monkeypatch.setattr(settings, "CURATOR_MAX_EXTRACT_CHARS", 1000)
+    caplog.set_level(logging.INFO, logger="backend.services.sprite_agent_service")
+
+    async def _oversized_report(
+        owner_user_id,
+        owner_name,
+        user_id,
+        session_id,
+        message,
+        channel=None,
+        model_provider=None,
+        model_id=None,
+        credential_id=None,
+        persona=None,
+        agent_name=None,
+        agent_id=None,
+    ):
+        part_env.digest_calls.append((session_id, message))
+        return "\n".join(f"line {i}: " + "z" * 60 for i in range(40))
+
+    monkeypatch.setattr(sprite_agent_service, "run_chat", _oversized_report)
+
+    key, uid = await _register(client)
+    curator = await _digest_curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    owner = UUID(str(curator["user_id"]))
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+    await _push_events(client, key, [_turn("w1", "work one", OLD + timedelta(hours=1))])
+
+    await agent_schedules._run_curator_part(agent_id, first, metered=False)
+
+    page = await pool.fetchval(
+        "SELECT content_markdown FROM pages WHERE owner_user_id = $1 AND name = $2",
+        owner,
+        f"drain-report-{first}",
+    )
+    body = page.removeprefix(f"# Drain report {first}\n\n").removesuffix("\n")
+    assert len(body.encode()) <= 1000, "the page carried an unclamped digest report"
+    assert body.startswith("line 0: ")
+    assert any("curator extract clamped" in r.getMessage() for r in caplog.records), (
+        "the clamp bound without naming itself"
+    )
+
+
+@pytest.mark.asyncio
+async def test_compose_folds_only_the_prefix_that_fits_under_the_ceiling(
+    client: AsyncClient, pool, monkeypatch, part_env, caplog
+):
+    """STAS-560's measured failure: test_banks had 1571 composable parts whose
+    reports assemble into a ~460 KB argv element — over the kernel's 131072-byte
+    single-string limit, so exec died with E2BIG every tick. The compose pass now
+    folds the largest prefix that fits under the declared ceiling, prunes only what
+    it folded, and says so on one INFO line; the fold loop's next pass picks up the
+    rest. No report is dropped and no pass's argv crosses the limit."""
+    import logging
+
+    from backend.config import settings
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    curator = await _digest_curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    owner = UUID(str(curator["user_id"]))
+    cursor, parts = _cut_cursor(OLD, 24, 5, max_open=5)
+    for part_id in parts:
+        # A finished part's slot carries its committed edge; the stamp alone does not
+        # write one, so the fixture states the fact a real part run would have left.
+        cursor["parts"][part_id]["through"] = cursor["parts"][part_id]["to"]
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+    for part_id in parts:
+        await _mark_done(pool, agent_id, part_id)
+        await agent_schedules._write_part_report_page(owner, part_id, "r" * 8000 + "\n")
+
+    # Two reports (~8033 bytes each with their heading) fit under 17000; a third
+    # would take the assembled set to ~24099.
+    monkeypatch.setattr(settings, "CURATOR_MAX_COMPOSE_EXTRACT_BYTES", 17000)
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+
+    assert await agent_schedules._compose_drain_parts(await agent_service.get_agent_by_id(agent_id))
+
+    stored = await _stored(pool, agent_id)
+    remaining = [p for p in parts if p in (stored["drain_cursor"].get("parts") or {})]
+    assert remaining == parts[2:], (
+        f"only the first batch may fold and prune; the rest stand for the next pass, got {remaining}"
+    )
+
+    batched = [
+        r.getMessage() for r in caplog.records if "curator compose batched" in r.getMessage()
+    ]
+    assert len(batched) == 1, batched
+    assert "composable=5" in batched[0] and "folded=2" in batched[0], batched[0]
+
+    # The writer turn spent is exactly one, carrying exactly the batch's reports.
+    assert len(part_env.digest_calls) == 1
+    fold_message = part_env.digest_calls[0][1]
+    assert "2 drain part report(s)" in fold_message
+    assert fold_message.count("### Part ") == 2

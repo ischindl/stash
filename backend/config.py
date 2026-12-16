@@ -473,6 +473,25 @@ class Settings:
     # overrides live on agents.max_pass_input_chars; this setting is the deployment-wide
     # value that rows with no override of their own resolve to.
     CURATOR_MAX_PASS_INPUT_CHARS: int = int(os.getenv("CURATOR_MAX_PASS_INPUT_CHARS", "8192"))
+    # STAS-560: the digest model's report rides verbatim into the write phase's argv
+    # (prompts._digest_report). The digest prompt asks for "under 700 words" but nothing
+    # enforces it, so the report is bounded here, at the single exit of run_digest_phase.
+    # Measured healthy maximum on the founder stack 2026-12-16: 4845 bytes (drain part
+    # page), 2587 bytes (personal digest session) — 8192 keeps every observed report
+    # intact, and template (~7.9 KB) + extracts + persona stay far under MAX_ARG_STRLEN.
+    # The ceiling is enforced in UTF-8 bytes: the kernel's limit counts bytes.
+    CURATOR_MAX_EXTRACT_CHARS: int = int(os.getenv("CURATOR_MAX_EXTRACT_CHARS", "8192"))
+    # STAS-560: the compose pass assembles every composable drain part report into one
+    # argv element. Measured 2026-12-16: test_banks had 1571 composable parts whose
+    # reports total 402205 bytes — the assembled message (~460 KB) overruns the kernel's
+    # 131072-byte single-argument limit and exec dies with E2BIG. The ceiling bounds one
+    # compose pass's folded extract set; the fold loop repeats until the composable
+    # prefix is exhausted, pruning only what it folded. 98304 (96 KiB) leaves ~24 KB
+    # headroom under 131072 for the render_curator_prompt template (measured 7887 B)
+    # and the digest-report wrapper.
+    CURATOR_MAX_COMPOSE_EXTRACT_BYTES: int = int(
+        os.getenv("CURATOR_MAX_COMPOSE_EXTRACT_BYTES", "98304")
+    )
 
 
 settings = Settings()
