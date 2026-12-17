@@ -133,6 +133,10 @@ class Turn:
     text: str
     tool_calls: list[ToolCall] = field(default_factory=list)
     blocks: list[dict] = field(default_factory=list)
+    # The provider's own usage object (Anthropic's `Usage`, with its
+    # cache_creation/cache_read token counts), or None when the provider does
+    # not report one. Callers read it for logging and pricing, never for control.
+    usage: object | None = None
 
 
 class Route(Protocol):
@@ -167,6 +171,7 @@ class Route(Protocol):
         messages: list[dict],
         tools: list[dict],
         max_tokens: int,
+        cache_control: dict | None = None,
     ) -> Turn: ...
 
 
@@ -198,6 +203,7 @@ class _AnthropicRoute:
         messages: list[dict],
         tools: list[dict],
         max_tokens: int,
+        cache_control: dict | None = None,
     ) -> Turn:
         # `_get_client` is called by module-level name so a test seam on the
         # module intercepts the provider, as it did before this layer existed.
@@ -210,6 +216,8 @@ class _AnthropicRoute:
             kwargs["system"] = system
         if tools:
             kwargs["tools"] = tools
+        if cache_control is not None:
+            kwargs["cache_control"] = cache_control
         response = await _get_client().messages.create(**kwargs)
         return Turn(
             stop_reason=response.stop_reason,
@@ -220,6 +228,7 @@ class _AnthropicRoute:
                 if b.type == "tool_use"
             ],
             blocks=[b.model_dump() for b in response.content],
+            usage=getattr(response, "usage", None),
         )
 
 
@@ -290,7 +299,11 @@ class _LocalRoute:
         messages: list[dict],
         tools: list[dict],
         max_tokens: int,
+        cache_control: dict | None = None,
     ) -> Turn:
+        # `cache_control` is Anthropic's prompt-cache knob; a chat-completions
+        # box has no equivalent request field, so it is not sent here — the same
+        # way `tier` above has no meaning on this route.
         payload: dict = {
             "model": self.model,
             "messages": _chat_messages(system, messages),

@@ -60,7 +60,7 @@ services:
       retries: 5
 
   backend:
-    image: ghcr.io/fergana-labs/stash-backend:0.1.495
+    image: ghcr.io/fergana-labs/stash-backend:0.1.498
     restart: always
     expose:
       - "3456"
@@ -86,7 +86,7 @@ services:
       start_period: 30s
 
   worker:
-    image: ghcr.io/fergana-labs/stash-backend:0.1.495
+    image: ghcr.io/fergana-labs/stash-backend:0.1.498
     restart: always
     depends_on:
       postgres:
@@ -117,7 +117,7 @@ services:
   # 6 children x 800MB (see worker_max_memory_per_child) = ~4.8GB ceiling plus
   # the parent; the container carries no memory limit and the host has 125GB.
   heavy-worker:
-    image: ghcr.io/fergana-labs/stash-backend:0.1.495
+    image: ghcr.io/fergana-labs/stash-backend:0.1.498
     restart: always
     depends_on:
       postgres:
@@ -136,7 +136,7 @@ services:
     command: ["celery", "-A", "backend.celery_app", "worker", "--loglevel=info", "--concurrency=6", "-Q", "heavy"]
 
   sync-worker:
-    image: ghcr.io/fergana-labs/stash-backend:0.1.495
+    image: ghcr.io/fergana-labs/stash-backend:0.1.498
     restart: always
     depends_on:
       postgres:
@@ -161,7 +161,7 @@ services:
   # test_local_exec_agent_env.py requires every celery worker lane to name it, and
   # this lane execs no agent turn of its own.
   viz-worker:
-    image: ghcr.io/fergana-labs/stash-backend:0.1.495
+    image: ghcr.io/fergana-labs/stash-backend:0.1.498
     restart: always
     depends_on:
       postgres:
@@ -180,7 +180,7 @@ services:
     command: ["celery", "-A", "backend.celery_app", "worker", "--loglevel=info", "--concurrency=1", "-Q", "viz"]
 
   beat:
-    image: ghcr.io/fergana-labs/stash-backend:0.1.495
+    image: ghcr.io/fergana-labs/stash-backend:0.1.498
     restart: always
     depends_on:
       redis:
@@ -196,7 +196,7 @@ services:
     command: ["celery", "-A", "backend.celery_app", "beat", "--loglevel=info"]
 
   frontend:
-    image: ghcr.io/fergana-labs/stash-frontend:0.1.495
+    image: ghcr.io/fergana-labs/stash-frontend:0.1.498
     restart: always
     expose:
       - "3457"

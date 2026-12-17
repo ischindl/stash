@@ -924,13 +924,22 @@ async def run_scope(scope: CurationScope, instructions: str | None, route: llm.R
             messages=messages,
             tools=_RETRY_TOOLS if truncated_responses else _TOOLS,
             max_tokens=_MAX_OUTPUT_TOKENS,
+            # Advance the cache breakpoint as tool results extend this scope's history.
+            cache_control={"type": "ephemeral", "ttl": "5m"},
         )
+        usage = getattr(answer, "usage", None)
         logger.info(
-            "curator scope=%s turn=%s model_end elapsed=%.1fs stop=%s",
+            "curator scope=%s turn=%s model_end elapsed=%.1fs stop=%s "
+            "input_tokens=%s cache_creation_input_tokens=%s cache_read_input_tokens=%s "
+            "output_tokens=%s",
             scope.destination,
             turn + 1,
             time.monotonic() - started,
             answer.stop_reason,
+            usage.input_tokens if usage else None,
+            usage.cache_creation_input_tokens if usage else None,
+            usage.cache_read_input_tokens if usage else None,
+            usage.output_tokens if usage else None,
         )
         # The turn is spent once the answer is in hand, before anything here may
         # refuse it: a completion the provider answered is what the run paid for,
