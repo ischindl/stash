@@ -104,6 +104,36 @@ def session_key(harness: Harness, session_id: str, native_id: str | None) -> str
     return native_id
 
 
+# Linux refuses to exec when any single argv/envp string exceeds 32 pages
+# (x86-64: 32 * 4096 = 131072 bytes); the breach surfaces from
+# create_subprocess_exec as a bare "OSError: [Errno 7] Argument list too long".
+# STAS-560 measured it on the founder stack: a ~460 KB compose message riding on
+# the `-p` argument. Checking size here — before exec, on every harness — turns
+# every future breach into a failure that names its cause instead of the binary.
+MAX_ARG_STRLEN = 32 * 4096
+
+
+def _guard_argv_size(harness: Harness, argv: list[str]) -> list[str]:
+    """Refuse an argv element at or over the kernel's single-string limit before exec.
+
+    The oversized element is named by the flag it rides on — the preceding argv
+    element when that is a flag, else the positional prompt — so the operator
+    reads the cause (harness, flag, byte length) instead of Errno 7. The guard
+    checks size only, never content: a legal-size argv builds byte-identical.
+    """
+    for index, arg in enumerate(argv):
+        size = len(arg.encode("utf-8"))
+        if size >= MAX_ARG_STRLEN:
+            preceding = argv[index - 1] if index > 0 else ""
+            flag = preceding if preceding.startswith("-") else "positional prompt"
+            raise ValueError(
+                f"harness {harness.id}: argv element on {flag} is {size} bytes, at or over "
+                f"MAX_ARG_STRLEN ({MAX_ARG_STRLEN} bytes); exec would fail with "
+                "E2BIG (Argument list too long)"
+            )
+    return argv
+
+
 def build_argv(
     harness: Harness,
     prompt: str,
@@ -148,7 +178,7 @@ def build_argv(
         ]
         if disallowed_tools:
             argv += ["--disallowedTools", ",".join(disallowed_tools)]
-        return argv
+        return _guard_argv_size(harness, argv)
 
     if harness is CODEX:
         # Codex mints its own thread id and has no persistent system-prompt
@@ -157,13 +187,16 @@ def build_argv(
         base = ["codex", "exec"]
         if resume and session_key:
             base += ["resume", session_key]
-        return [
-            *base,
-            full,
-            "--json",
-            "--skip-git-repo-check",
-            "--dangerously-bypass-approvals-and-sandbox",
-        ]
+        return _guard_argv_size(
+            harness,
+            [
+                *base,
+                full,
+                "--json",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ],
+        )
 
     if harness is OPENCODE:
         full = f"{system_prompt}\n\n{prompt}"
@@ -179,7 +212,7 @@ def build_argv(
         ]
         if resume and session_key:
             argv += ["-s", session_key]
-        return argv
+        return _guard_argv_size(harness, argv)
 
     if harness is PI:
         # One-shot headless turn against the user's local endpoint. The model
@@ -212,7 +245,7 @@ def build_argv(
         argv += ["--thinking", thinking]
         if resume and session_key:
             argv += ["--session", session_key]
-        return argv
+        return _guard_argv_size(harness, argv)
 
     raise ValueError(f"unhandled harness: {harness.id}")
 

@@ -362,6 +362,66 @@ def test_pi_argv_refuses_a_level_pi_does_not_know():
         )
 
 
+# --- the argv size guard (STAS-560) ------------------------------------------
+# The kernel refuses to exec a single argv/envp string at or over 32 pages
+# (131072 bytes on x86-64) with a bare "OSError: [Errno 7] Argument list too
+# long". STAS-560 measured that breach on the founder stack: a ~460 KB compose
+# message riding on pi's -p argument. The guard names the cause before exec.
+
+
+def test_pi_argv_refuses_an_oversized_prompt_before_exec():
+    big = "x" * h.MAX_ARG_STRLEN
+    with pytest.raises(ValueError) as excinfo:
+        h.build_argv(
+            h.PI,
+            big,
+            session_key=None,
+            resume=False,
+            system_prompt="sys",
+            model="mock-1",
+            thinking="off",
+        )
+    message = str(excinfo.value)
+    assert "pi" in message
+    assert "-p" in message
+    assert str(len(big.encode())) in message
+
+
+def test_claude_argv_refuses_an_oversized_system_prompt():
+    big = "s" * h.MAX_ARG_STRLEN
+    with pytest.raises(ValueError) as excinfo:
+        h.build_argv(h.CLAUDE, "hi", session_key="k", resume=False, system_prompt=big)
+    message = str(excinfo.value)
+    assert "claude-code" in message
+    assert "--append-system-prompt" in message
+
+
+def test_argv_one_byte_under_the_limit_still_builds():
+    """The guard checks size only, never content: a legal-size payload — however
+    large — builds on every harness, with every element under the limit."""
+    big = "x" * (h.MAX_ARG_STRLEN - 1)
+    argv = h.build_argv(
+        h.PI,
+        big,
+        session_key=None,
+        resume=False,
+        system_prompt=big,
+        model="mock-1",
+        thinking="off",
+    )
+    assert argv[argv.index("-p") + 1] == big
+    assert argv[argv.index("--append-system-prompt") + 1] == big
+    for harness in (h.CLAUDE, h.CODEX, h.OPENCODE):
+        # Claude always carries its session id on argv; the other two only when
+        # resuming, so None is legal there. Codex and opencode fuse system and
+        # prompt into ONE positional element, so their payload leaves room for
+        # the fuse.
+        key = "k" if harness is h.CLAUDE else None
+        payload = "x" * (h.MAX_ARG_STRLEN - 10) if harness in (h.CODEX, h.OPENCODE) else big
+        built = h.build_argv(harness, "hi", session_key=key, resume=False, system_prompt=payload)
+        assert all(len(arg.encode()) < h.MAX_ARG_STRLEN for arg in built)
+
+
 def test_pi_fixture_maps_to_contract_events():
     events, state = _map_pi_fixture()
 

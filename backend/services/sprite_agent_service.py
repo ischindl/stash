@@ -933,6 +933,34 @@ def _wall_deadline(
     return asyncio.create_task(_fire()), cut
 
 
+def _clamp_extract_report(extracts: str, agent_id) -> str:
+    """Bound one digest report at the single exit every digest output passes.
+
+    STAS-560: the report rides verbatim into the write phase's argv
+    (prompts._digest_report), and the digest prompt's "under 700 words" is a
+    request, not a limit. The clamp is a bounded grant in the STAS-556 pattern:
+    cut at the last line boundary at or below the ceiling, one loud INFO line
+    when the ceiling binds naming the agent, the raw size, the ceiling, and the
+    granted size. A report under the ceiling passes through byte-identical.
+    """
+    ceiling = settings.CURATOR_MAX_EXTRACT_CHARS
+    raw = extracts.encode("utf-8")
+    if len(raw) <= ceiling:
+        return extracts
+    cut = raw[:ceiling].decode("utf-8", errors="ignore")
+    boundary = cut.rfind("\n")
+    if boundary != -1:
+        cut = cut[:boundary]
+    logger.info(
+        "curator extract clamped: agent=%s raw_bytes=%s ceiling=%s granted_bytes=%s",
+        agent_id,
+        len(raw),
+        ceiling,
+        len(cut.encode("utf-8")),
+    )
+    return cut
+
+
 async def run_digest_phase(
     agent: dict,
     run_stamp: str,
@@ -998,6 +1026,7 @@ async def run_digest_phase(
     )
     if extracts == STOPPED_NOTE:
         return extracts
+    extracts = _clamp_extract_report(extracts, agent["id"])
     if not extracts.strip():
         raise RuntimeError("digest phase returned no extracts")
     return extracts

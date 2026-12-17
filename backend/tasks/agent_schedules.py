@@ -1231,7 +1231,17 @@ async def _compose_drain_parts(agent: dict) -> bool:
     if not ready:
         return False
 
-    reports = []
+    # STAS-560: fold only as many of the composable prefix as the assembled extract
+    # set fits under the declared ceiling — the assembled reports ride into the
+    # writer turn's argv as ONE element, and the kernel refuses a single argv string
+    # at or over 131072 bytes (MAX_ARG_STRLEN). The fold loop in `_run_curator_locked`
+    # repeats until the prefix is exhausted, and each pass prunes only what it folded:
+    # no report is dropped, and no pass's argv crosses the limit. The first report
+    # joins unconditionally — a single report over the ceiling is a content pathology
+    # the harness guard names, not a batch to truncate.
+    ceiling = settings.CURATOR_MAX_COMPOSE_EXTRACT_BYTES
+    reports: list[tuple[str, str]] = []
+    folded_bytes = 0
     for part_id in ready:
         report = await _read_part_report(owner, part_id)
         if report is None:
@@ -1240,12 +1250,29 @@ async def _compose_drain_parts(agent: dict) -> bool:
                 "fold. A slot is marked done only after its page is written, so this pair of "
                 "facts contradicts and the window cannot be composed from nothing."
             )
+        chunk_bytes = len(f"### Part {part_id}\n\n{report}".encode()) + 2
+        if reports and folded_bytes + chunk_bytes > ceiling:
+            break
         reports.append((part_id, report))
-    # The composed span the writer is told about: the oldest part's `from` and the newest
-    # composed `through`. The prompt's window words and the CLI command are built from these
-    # two, so the writer can open raw material only inside the span it is folding.
-    span_start = curation_service.slot_instant(parts[ready[0]], "from")
-    edge = curation_service.slot_instant(parts[ready[-1]], "through")
+        folded_bytes += chunk_bytes
+    if len(reports) < len(ready):
+        # Named out loud in the 556 pattern: the ceiling is the number that stopped
+        # the fold, and the count left standing is what the next pass picks up.
+        logger.info(
+            "curator compose batched: agent=%s composable=%s folded=%s ceiling_bytes=%s "
+            "folded_bytes=%s",
+            agent_id,
+            len(ready),
+            len(reports),
+            ceiling,
+            folded_bytes,
+        )
+    # The composed span the writer is told about: the oldest folded part's `from` and
+    # the newest composed `through`. The prompt's window words and the CLI command are
+    # built from these two, so the writer can open raw material only inside the span
+    # it is folding.
+    span_start = curation_service.slot_instant(parts[reports[0][0]], "from")
+    edge = curation_service.slot_instant(parts[reports[-1][0]], "through")
     assembled = "\n\n".join(
         [f"{len(reports)} drain part report(s), oldest window first."]
         + [f"### Part {part_id}\n\n{report}" for part_id, report in reports]
@@ -1296,15 +1323,16 @@ async def _compose_drain_parts(agent: dict) -> bool:
     logger.info(
         "drain compose agent=%s parts=%s..%s folded=%s through=%s wall=%.1fs",
         agent_id,
-        ready[0],
-        ready[-1],
-        len(ready),
+        reports[0][0],
+        reports[-1][0],
+        len(reports),
         edge.isoformat(),
         time.monotonic() - started,
     )
     async with get_pool().acquire() as conn, conn.transaction():
         composed = {
-            part_id: curation_service.slot_instant(parts[part_id], "through") for part_id in ready
+            part_id: curation_service.slot_instant(parts[part_id], "through")
+            for part_id, _report in reports
         }
         retired = await _commit_composition(conn, agent, composed)
     if retired:
