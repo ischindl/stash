@@ -29,43 +29,31 @@
 # nothing builds: docker-compose.dogfood.yml declares it as a required interpolation
 # with no default, and compose resolves it for every command, `config` and `up`
 # included. Set it to the same commit's pi overlay, e.g.
-#   BASE_IMAGE=stash-backend:main-613f2d88-pi docker compose -p stash ... config --quiet
+#   BASE_IMAGE=stash-backend:main-d7d58a39-pi docker compose -p stash ... config --quiet
 #
-# PINNED 2026-12-15 UTC to `613f2d88`, trunk's tip, built from a tree detached at exactly it by the
-# runbook. Both hexes name that one commit. What this window carries over the previous pin (`8ab8807a`,
-# 2026-12-09) that this founder stack has never run: per-curator Drain-now control and chain-stop
-# guard readout (STAS-540, the headline); wall-cut drain parts requeued into their own bounded slot
-# (STAS-537); a per-box thinking format stored and qwen-style stop-thinking rendered explicitly
-# (STAS-551); the scheduled curator gate dialing the lane's pinned box instead of the account default
-# (STAS-552); the curator per-pass input clamp configurable per lane (STAS-556); the re-runnable
-# transcript-copy purge door and the pseudo end-user release pass (STAS-544); the mandatory
-# pre-landing tree-cleanliness predicate (STAS-546); the .env.bak wildcard guard (STAS-548); the
-# drain re-measurement report (STAS-539); heavy-worker concurrency 2 -> 6 (operator order). Release
-# stays at `0.1.495`.
+# PINNED 2026-12-18 UTC to `d7d58a39`, trunk's tip, built from a tree detached at exactly it by the
+# runbook. Both hexes name that one commit. What this window carries over the previous pin (`613f2d88`,
+# 2026-12-15): the upstream absorb of `30c3cbb4` (release bumps up to `0.1.498`, plugin `0.1.567`,
+# dependency bumps) and STAS-560 -- the E2BIG guard in harness.build_argv, the digest clamp, and the
+# compose batching ceiling. 16 commits, 18 files.
 #
-# This window moves the founder database by THREE revisions: head goes `0279` -> `0282`
-# (`0280_curator_max_pass_input_chars`, `0281_local_endpoint_thinking_format`,
-# `0282_curator_chain_stop_guard`). The boot's `alembic upgrade head` RUNS them against the founder
-# database, so rollback is no longer merely re-pointing at the previous pair: a previous image cannot
-# boot against a schema it has never seen, and a real rollback runs the downgrade from the NEW image
-# first (runbook, "Rollback, with the truth"; rehearse on the proof copy).
+# This window moves the founder database ZERO revisions: no file under backend/migrations/versions/
+# changed between the pins; both read single head `0282` and the founder database already sits at
+# `0282`. The boot's `alembic upgrade head` is a no-op, so rollback stays merely re-pointing at the
+# previous pair.
 #
 # Proof, on a copy of the founder's own database and never on the founder's database: the dump
-# (`pg_dump -Fc`, 1 611 845 240 bytes, rc 0, 1045 TOC entries) restored `-j 4` into a pgvector/pg16
-# container this deploy owned; the copy reads stamp `0279`. Booting the candidate against it ran
-# `Running upgrade` lines `0279 -> 0280 -> 0281 -> 0282`, answered `/health` 200
-# `{"status":"ok"}`, and logged zero error/traceback/exception lines. One golden built from empty
-# in that same cluster, at head `0282`, name-level inventory against the migrated copy: 2739 objects
-# each, ZERO in both directions. One proof-harness artifact on the way: the first candidate boot died
-# `cryptography.fernet.InvalidToken` because the run container lacked the `stash_backend_secrets`
-# volume at `/app/.secrets` (the entrypoint reads the key from there); not a code defect -- the green
-# boot carries that mount.
+# (`pg_dump -Fc`, 1.6 GB, 1034 TOC entries, rc 0) restored `-j 4` into a pgvector/pg16 container this
+# deploy owned; the copy reads stamp `0282`. Booting the candidate against it ran NO `Running upgrade`
+# lines (stamp already at head), answered `/health` 200 `{"status":"ok"}`, and logged zero
+# error/traceback/exception lines. One golden built from empty in that same cluster, at head `0282`,
+# name-level inventory against the restored copy: 2739 objects each, ZERO in both directions.
+# `X-Stash-Cli-Latest` reads `0.1.498` on the proof boot, equal to pyproject.toml at this commit.
 #
-# `X-Stash-Cli-Latest` does NOT discriminate this pair -- both pins are `0.1.495` -- so `docker
-# inspect` lane by lane is the reading that measures the claim. This cutover starts six lanes on
-# `main-613f2d88`: backend, worker, heavy-worker, viz-worker, beat and frontend. `sync-worker` is
+# This cutover starts six lanes on
+# `main-d7d58a39`: backend, worker, heavy-worker, viz-worker, beat and frontend. `sync-worker` is
 # pinned to the same commit in this file but left running on its prior image (it carries a backlog
-# the runbook says not to restart casually); it picks up `613f2d88` whenever it is next recycled.
+# the runbook says not to restart casually); it picks up `d7d58a39` whenever it is next recycled.
 # `viz-worker` is recreated because beat publishes into `viz` whether or not a consumer is up.
 #
 # The dump, the restore log and the proof cluster (island copy plus both goldens) sit outside this
@@ -83,34 +71,34 @@
 
 services:
   backend:
-    image: stash-backend:main-613f2d88-pi
+    image: stash-backend:main-d7d58a39-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   worker:
-    image: stash-backend:main-613f2d88-pi
+    image: stash-backend:main-d7d58a39-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   heavy-worker:
-    image: stash-backend:main-613f2d88-pi
+    image: stash-backend:main-d7d58a39-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   sync-worker:
-    image: stash-backend:main-613f2d88-pi
+    image: stash-backend:main-d7d58a39-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   viz-worker:
-    image: stash-backend:main-613f2d88-pi
+    image: stash-backend:main-d7d58a39-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   beat:
-    image: stash-backend:main-613f2d88-pi
+    image: stash-backend:main-d7d58a39-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   frontend:
-    image: stash-frontend:main-613f2d88
+    image: stash-frontend:main-d7d58a39
