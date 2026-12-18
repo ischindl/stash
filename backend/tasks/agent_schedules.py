@@ -928,14 +928,74 @@ async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, met
     started = time.monotonic()
     gauge_member: tuple[str, UUID, str] | None = None
     charged = False
-    # The grant this part is priced with, read once. It is named here rather than at
-    # its one use because the account below has to report the SAME number the commit
-    # was bounded by, and a second call would be a second source for a budget the part
-    # may never have been handed at all (an empty window never asks for one). It stays
-    # outside the `window_has_rows` arm on purpose: the failure branch below reads it,
-    # and a name a raise could leave unbound is a crash on top of the real crash.
+    # The grant this part is priced with, named outside the `window_has_rows` arm:
+    # the failure branch below reads it, and a name a raise could leave unbound is a
+    # crash on top of the real crash. An empty window never asks for one, so the arm
+    # below is the only place it is read — once, before anything is spent, because
+    # the passability probe and the commit after the turn must share the same number.
     pass_budget: int | None = None
     if window_has_rows:
+        # The grant is read from the row's own configuration before anything is
+        # spent: `curator_calibration.price` answers from the row's stored samples
+        # and the row's ceilings — no endpoint knock — which is what lets it stand
+        # ahead of the identity and gauge checks. The overrides the turn's `row`
+        # carries (curated_through et al) feed none of its inputs, so `agent`
+        # prices identically to the old post-turn call.
+        pass_budget = await curation_service.drain_budget_of(agent)
+        # The passability probe (STAS-561): a window with events but no part this
+        # budget can carry forfeits through its impassable front instant instead of
+        # spending a turn on a feed that hands out nothing. The empty-window
+        # precedent below is the shape it follows: no turn, no charge, no gauge
+        # member, no run-account row.
+        front = await curation_service.impassable_front(
+            owner,
+            read_position,
+            slot_to,
+            agent["curator_wiki"],
+            agent.get("curator_folder_id"),
+            pass_budget,
+        )
+        if front is not None:
+            logger.warning(
+                "drain part=%s agent=%s guard=impassable_front_forfeit front=%s "
+                "events=%d chars=%d budget=%d",
+                part_id,
+                agent_id,
+                front.boundary.isoformat(),
+                front.events,
+                front.chars,
+                pass_budget,
+            )
+            # The fixed server-authored report lands BEFORE any stamp that could
+            # make the slot `done`, so compose/fold never meets a report-less done
+            # part — no new branch in `drain_composable_parts` or the fold.
+            await _write_part_report_page(
+                owner,
+                part_id,
+                f"Forfeited unread: the window's front instant "
+                f"{front.boundary.isoformat()} carries {front.events} events and "
+                f"{front.chars} characters, over the {pass_budget}-character "
+                "budget one pass can carry. The slot advanced through that "
+                "instant with no model turn.",
+            )
+            async with get_pool().acquire() as conn, conn.transaction():
+                await agent_service.advance_drain(
+                    conn,
+                    agent_id,
+                    read_position.at,
+                    (agent["drain_cursor"]["parts"][part_id].get("cursor") or {}),
+                    front.boundary,
+                    {},
+                    part_id=part_id,
+                )
+                if front.boundary >= slot_to:
+                    await agent_service.mark_drain_part_done(conn, agent_id, part_id)
+            # Re-coordinate either way: a forfeit that did not reach its `to`
+            # leaves the slot open at the committed instant, and the next dispatch
+            # resumes inside its own window — that is how a multi-instant window
+            # drains at one instant per unmetered dispatch.
+            await _coordinate_drain_parts(await agent_service.get_agent_by_id(agent_id))
+            return
         identity = await _part_endpoint_identity(agent)
         if identity is None:
             logger.info(
@@ -1003,7 +1063,6 @@ async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, met
                     "the slot stays open at its committed position for the next dispatch",
                     by_user=exc.by_user,
                 ) from exc
-            pass_budget = await curation_service.drain_budget_of(row)
             through = await curation_service.complete_through(
                 owner,
                 curation_service.position_of(row),

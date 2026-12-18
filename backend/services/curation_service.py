@@ -779,6 +779,69 @@ def _position_of(event: dict) -> Position:
     return Position(at=event["created_at"], event_id=event["event_id"])
 
 
+@dataclass(frozen=True, slots=True)
+class ImpassableFront:
+    """What a drain part forfeits when its window has events but no passable part.
+
+    The boundary is the front group's last instant — the one `_budget_decision`
+    would have skipped — and the counts name the size of what is written off, so
+    the caller's one warning line can carry the whole loss: after it, the instant
+    sits behind the slot's committed position, outside every future feed.
+    """
+
+    boundary: datetime
+    events: int
+    chars: int
+
+
+async def impassable_front(
+    owner_user_id: UUID,
+    position: Position,
+    until: datetime,
+    wiki: str,
+    folder_id: UUID | None,
+    budget: int | None,
+) -> ImpassableFront | None:
+    """The instant a part forfeits through when its window is impassable, or None.
+
+    The part lane's probe (STAS-561), and the only reader that asks the question
+    "is there ANY part this budget can carry?" without handing one out. It fetches
+    the windowed feed exactly as `complete_through` does and runs the same
+    `_budget_decision`, answering one question: the decision's `no_part` — the
+    leading instant over budget with nothing passable behind it. On `no_part` it
+    names the front group's last instant as the boundary the pass advances through
+    with zero model turns; on anything else — empty feed, passable front, a front
+    that gets skipped with a passable group behind — it returns None and the
+    caller's normal path runs untouched.
+
+    This function only answers; the caller says the forfeit out loud. The boundary
+    it names stands strictly ahead of `position`: the feed reads strictly ahead of
+    the position it fences on, and a part's committed pair carries no event half,
+    so the front group's instant cannot sit at or behind the read position.
+    """
+    events, _has_more = await _feed_events(
+        owner_user_id, position, until, _MAX_EVENTS, wiki, folder_id
+    )
+    if not events:
+        return None
+    decision = _budget_decision(events, budget, position)
+    if not decision.no_part:
+        return None
+    # The front group, grouped exactly as `_budget_decision` groups it: the feed is
+    # ordered by (created_at, id), so the front is the leading run of one instant.
+    front: list[dict] = []
+    for event in events:
+        if front and event["created_at"] != front[-1]["created_at"]:
+            break
+        front.append(event)
+    boundary = front[-1]["created_at"]
+    if position.at is not None:
+        assert boundary > position.at, (
+            "a forfeit boundary must stand strictly ahead of the position it reads from"
+        )
+    return ImpassableFront(boundary=boundary, events=len(front), chars=_group_chars(front))
+
+
 async def drain_budget_of(agent: dict) -> int:
     """The input characters one draining pass of this curator may carry.
 

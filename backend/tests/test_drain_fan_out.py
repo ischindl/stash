@@ -990,6 +990,229 @@ async def test_an_empty_window_earns_its_edge_without_a_model_turn(
     assert stored["last_run_outcome"] is None, "an empty window spent a charge"
 
 
+# ---------------------------------------------------------------------------
+# The impassable-front probe and its forfeit path (STAS-561)
+# ---------------------------------------------------------------------------
+
+
+def _synthetic(at: datetime, content: str, event_id: str) -> dict:
+    """One feed row in the shape `_budget_decision` and `_group_chars` read."""
+    return {"created_at": at, "content": content, "event_id": event_id}
+
+
+@pytest.mark.asyncio
+async def test_impassable_front_answers_only_the_no_part_shape(monkeypatch):
+    """The probe's whole contract: it names the front instant when `_budget_decision`
+    says no_part — whether the fetch is a lone over-budget group or a front with an
+    over-budget group behind — and returns None on an empty feed or any passable
+    front, so the caller's normal path runs untouched."""
+    from backend.services import curation_service
+
+    position = Position(at=OLD, event_id=None)
+    front_at = OLD + timedelta(hours=1)
+
+    def feed_with(events):
+        async def fake(owner_user_id, position, until, limit, wiki, folder_id=None):
+            return events, False
+
+        return fake
+
+    async def probe() -> "curation_service.ImpassableFront | None":
+        return await curation_service.impassable_front(
+            UUID(int=7), position, OLD + timedelta(hours=2), INTERNAL, None, 10
+        )
+
+    # (i) The leading group alone exceeds the budget and no group exists behind.
+    monkeypatch.setattr(
+        curation_service,
+        "_feed_events",
+        feed_with(
+            [
+                _synthetic(front_at, "x" * 100, "e1"),
+                _synthetic(front_at, "y" * 50, "e2"),
+            ]
+        ),
+    )
+    front = await probe()
+    assert front is not None
+    assert front.boundary == front_at
+    assert front.events == 2
+    assert front.chars == 150
+
+    # (ii) The group behind also exceeds: still no_part, still the FRONT instant.
+    monkeypatch.setattr(
+        curation_service,
+        "_feed_events",
+        feed_with(
+            [
+                _synthetic(front_at, "x" * 100, "e1"),
+                _synthetic(front_at + timedelta(hours=1), "z" * 100, "e2"),
+            ]
+        ),
+    )
+    front = await probe()
+    assert front is not None
+    assert front.boundary == front_at, "the boundary is the front group's, never the one behind"
+
+    # (iii) A passable front is not the probe's answer.
+    monkeypatch.setattr(
+        curation_service, "_feed_events", feed_with([_synthetic(front_at, "small", "e1")])
+    )
+    assert await probe() is None
+
+    # (iv) An empty feed is not the probe's answer.
+    monkeypatch.setattr(curation_service, "_feed_events", feed_with([]))
+    assert await probe() is None
+
+
+@pytest.mark.asyncio
+async def test_an_impassable_window_forfeits_its_front_without_a_model_turn(
+    client: AsyncClient, pool, monkeypatch, part_env, caplog
+):
+    """The part lane's STAS-561 contract: a window with events but no part the budget
+    can carry advances its slot through the impassable front instant with zero spend —
+    no digest turn (the stub raises if one is attempted), no gauge member, no
+    run-account row — one loud `guard=impassable_front_forfeit` warning, and the
+    fixed server-authored report page already on disk."""
+    import logging
+
+    from backend.services import curation_service
+    from backend.tasks import agent_schedules
+
+    async def tiny_budget(agent):
+        return 10
+
+    monkeypatch.setattr(curation_service, "drain_budget_of", tiny_budget)
+
+    async def no_turn_ever(*args, **kwargs):
+        raise AssertionError("the forfeit path must never spend a model turn")
+
+    monkeypatch.setattr(agent_schedules, "_part_digest_turn", no_turn_ever)
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _digest_curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+    front_at = OLD + timedelta(hours=1)
+    await _push_events(client, key, [_turn("w1", "x" * 500, front_at)])
+
+    await agent_schedules._run_curator_part(agent_id, first, metered=False)
+
+    assert part_env.digest_calls == []
+    assert part_env.redis.zsets == {}, "the forfeit path must never touch the endpoint gauge"
+    stored = await _stored(pool, agent_id)
+    assert stored["last_run_outcome"] is None, "a forfeit spent a charge"
+    slot = stored["drain_cursor"]["parts"][first]
+    assert slot["state"] == "open", "the front instant sits inside the window, not at its edge"
+    assert slot["through"] == front_at.isoformat()
+
+    forfeits = [
+        r.getMessage() for r in caplog.records if "guard=impassable_front_forfeit" in r.getMessage()
+    ]
+    assert len(forfeits) == 1, forfeits
+    assert front_at.isoformat() in forfeits[0]
+    assert "budget=10" in forfeits[0]
+
+    owner = UUID(str(curator["user_id"]))
+    pages = await pool.fetch(
+        "SELECT content_markdown FROM pages WHERE owner_user_id = $1 AND name = $2",
+        owner,
+        f"drain-report-{first}",
+    )
+    assert len(pages) == 1
+    assert "Forfeited unread" in pages[0]["content_markdown"]
+    assert front_at.isoformat() in pages[0]["content_markdown"]
+
+
+@pytest.mark.asyncio
+async def test_a_forfeit_reaching_the_window_edge_closes_the_part(
+    client: AsyncClient, pool, monkeypatch, part_env
+):
+    """When the impassable front IS the window's closed edge, the forfeit earns the
+    whole slot: `mark_drain_part_done` lands, the claim clears with it, and the fixed
+    report page is what compose will fold — written before the stamp, never after."""
+    from backend.services import curation_service
+    from backend.tasks import agent_schedules
+
+    async def tiny_budget(agent):
+        return 10
+
+    monkeypatch.setattr(curation_service, "drain_budget_of", tiny_budget)
+
+    key, uid = await _register(client)
+    curator = await _digest_curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+    edge_at = OLD + timedelta(hours=24)
+    await _push_events(client, key, [_turn("w1", "x" * 500, edge_at)])
+
+    await agent_schedules._run_curator_part(agent_id, first, metered=False)
+
+    assert part_env.digest_calls == []
+    stored = await _stored(pool, agent_id)
+    slot = stored["drain_cursor"]["parts"][first]
+    assert slot["state"] == "done"
+    assert slot["through"] == edge_at.isoformat()
+    assert slot["claim_expires_at"] is None, "a done part must not leave a live claim"
+    assert stored["last_run_outcome"] is None, "a forfeit spent a charge"
+
+    owner = UUID(str(curator["user_id"]))
+    pages = await pool.fetch(
+        "SELECT content_markdown FROM pages WHERE owner_user_id = $1 AND name = $2",
+        owner,
+        f"drain-report-{first}",
+    )
+    assert len(pages) == 1
+    assert "Forfeited unread" in pages[0]["content_markdown"]
+
+
+@pytest.mark.asyncio
+async def test_an_impassable_front_followed_by_a_passable_group_still_spends_its_turn(
+    client: AsyncClient, pool, monkeypatch, part_env, caplog
+):
+    """The regression pin: when a passable group stands behind the impassable front,
+    the decision skips the front and keeps the rest (STAS-497's forfeit shape) —
+    NOT no_part — so the probe answers None, the turn IS spent, and the commit lands
+    on kept_through exactly as before this card."""
+    import logging
+
+    from backend.services import curation_service
+    from backend.tasks import agent_schedules
+
+    async def tiny_budget(agent):
+        return 10
+
+    monkeypatch.setattr(curation_service, "drain_budget_of", tiny_budget)
+
+    caplog.set_level(logging.INFO, logger="backend.tasks.agent_schedules")
+    key, uid = await _register(client)
+    curator = await _digest_curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+    front_at = OLD + timedelta(hours=1)
+    kept_at = OLD + timedelta(hours=2)
+    await _push_events(
+        client,
+        key,
+        [_turn("w1", "x" * 500, front_at), _turn("w2", "ok", kept_at)],
+    )
+
+    await agent_schedules._run_curator_part(agent_id, first, metered=False)
+
+    assert len(part_env.digest_calls) == 1, "a passable group behind the front earns the turn"
+    stored = await _stored(pool, agent_id)
+    slot = stored["drain_cursor"]["parts"][first]
+    assert slot["state"] == "open"
+    assert slot["through"] == kept_at.isoformat(), "the commit stands on kept_through"
+    assert not [
+        r.getMessage() for r in caplog.records if "guard=impassable_front_forfeit" in r.getMessage()
+    ], "the probe must stay silent when a passable group exists behind the front"
+
+
 @pytest.mark.asyncio
 async def test_the_planning_gate_refuses_to_cut_past_two_times_the_endpoint_bound(
     client: AsyncClient, pool, monkeypatch, part_env
