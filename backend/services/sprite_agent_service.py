@@ -961,6 +961,24 @@ def _clamp_extract_report(extracts: str, agent_id) -> str:
     return cut
 
 
+def digest_turn_model(agent: dict) -> tuple[str | None, str | None, UUID | None]:
+    """Return `(provider, model_id, credential_id)` for a digest turn.
+
+    A drain part without a separate digest model still reads into a report, but
+    that read is the curator's single-phase model turn. It must therefore use
+    the curator's own model and pin; only an explicitly configured digest gets
+    the digest fields. A key-provider digest never inherits the local box pin.
+    """
+    provider = agent.get("digest_provider")
+    if provider is None:
+        return agent["model_provider"], agent.get("model_id"), agent.get("credential_id")
+    return (
+        provider,
+        agent.get("digest_model_id"),
+        agent.get("credential_id") if provider == "local" else None,
+    )
+
+
 async def run_digest_phase(
     agent: dict,
     run_stamp: str,
@@ -991,6 +1009,7 @@ async def run_digest_phase(
     reading a wall decision turns on, and a phase that raised would otherwise leave no
     record of the seconds it spent."""
     user_id = UUID(str(agent["user_id"]))
+    model_provider, model_id, credential_id = digest_turn_model(agent)
     digest_session, digest_prompt = await build_digest_turn(agent, run_stamp, until, since)
     in_flight["session_id"] = digest_session
     started = time.monotonic()
@@ -1001,14 +1020,9 @@ async def run_digest_phase(
             user_id,
             digest_session,
             digest_prompt,
-            model_provider=agent["digest_provider"],
-            model_id=agent.get("digest_model_id"),
-            # The row's pin names the LOCAL box; a digest configured on a key
-            # provider has no box to pin, and a pin would (rightly) fail loud
-            # as a provider mismatch. Only a local digest inherits the box.
-            credential_id=(
-                agent.get("credential_id") if agent["digest_provider"] == "local" else None
-            ),
+            model_provider=model_provider,
+            model_id=model_id,
+            credential_id=credential_id,
             persona=agent["system_prompt"],
             agent_name=agent["name"],
             agent_id=agent["id"],

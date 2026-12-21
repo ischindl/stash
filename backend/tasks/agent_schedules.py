@@ -1164,16 +1164,15 @@ async def _part_endpoint_identity(agent: dict) -> str | None:
     is the identity, because that is what shares the rate limit. None means the lane
     cannot dial at all (needs-auth), which the caller declines without spending.
     """
-    from ..services import agent_auth
+    from ..services import agent_auth, sprite_agent_service
 
-    prefer = agent.get("digest_provider")
-    credential_id = agent.get("credential_id") if prefer == "local" else None
+    prefer, model_id, credential_id = sprite_agent_service.digest_turn_model(agent)
     try:
         auth = await agent_auth.resolve(
             UUID(str(agent["user_id"])),
             prefer_provider=prefer,
             credential_id=credential_id,
-            model_id=agent.get("digest_model_id"),
+            model_id=model_id,
         )
     except (agent_auth.NeedsAuth, agent_auth.ProviderNotConfigured):
         return None

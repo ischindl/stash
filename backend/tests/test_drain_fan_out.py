@@ -818,6 +818,74 @@ async def _digest_curator(client: AsyncClient, pool, uid) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_a_single_phase_part_uses_the_writer_model_and_pin(monkeypatch):
+    """A drain part still produces a report, but without a digest model it must
+    use the curator's own model and endpoint pin, not resolve an unpinned digest."""
+    from types import SimpleNamespace
+
+    from backend.services import agent_auth
+    from backend.tasks import agent_schedules
+
+    pinned = UUID("11111111-1111-1111-1111-111111111111")
+    agent = {
+        "id": UUID("22222222-2222-2222-2222-222222222222"),
+        "user_id": UUID("33333333-3333-3333-3333-333333333333"),
+        "name": "RunFusion",
+        "model_provider": "local",
+        "model_id": "deepseek-v4",
+        "credential_id": pinned,
+        "digest_provider": None,
+        "digest_model_id": None,
+        "system_prompt": "persona",
+    }
+
+    resolve_calls = []
+
+    async def fake_resolve(user_id, prefer_provider=None, credential_id=None, model_id=None):
+        resolve_calls.append(
+            {
+                "prefer_provider": prefer_provider,
+                "credential_id": credential_id,
+                "model_id": model_id,
+            }
+        )
+        return SimpleNamespace(endpoint="http://resolved/v1", harness="pi")
+
+    monkeypatch.setattr(agent_auth, "resolve", fake_resolve)
+    assert await agent_schedules._part_endpoint_identity(agent) == "http://resolved/v1"
+    assert resolve_calls == [
+        {
+            "prefer_provider": "local",
+            "credential_id": pinned,
+            "model_id": "deepseek-v4",
+        }
+    ]
+
+    chat_calls = []
+
+    async def fake_build_digest_turn(*args, **kwargs):
+        return "session", "prompt"
+
+    async def fake_run_chat(*args, **kwargs):
+        chat_calls.append(kwargs)
+        return "extracts"
+
+    monkeypatch.setattr(sprite_agent_service, "build_digest_turn", fake_build_digest_turn)
+    monkeypatch.setattr(sprite_agent_service, "run_chat", fake_run_chat)
+    monkeypatch.setattr(sprite_agent_service, "_log_phase", lambda *args: None)
+
+    assert (
+        await sprite_agent_service.run_digest_phase(
+            agent, "stamp", "owner", None, {"session_id": None}
+        )
+        == "extracts"
+    )
+    assert chat_calls[0]["model_provider"] == "local"
+    assert chat_calls[0]["model_id"] == "deepseek-v4"
+    assert chat_calls[0]["credential_id"] == pinned
+
+
+@pytest.mark.asyncio
 async def test_a_part_run_commits_only_its_slot_writes_only_its_report_and_chains(
     client: AsyncClient, pool, monkeypatch, part_env, caplog
 ):
