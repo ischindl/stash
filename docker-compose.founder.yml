@@ -29,12 +29,12 @@
 # nothing builds: docker-compose.dogfood.yml declares it as a required interpolation
 # with no default, and compose resolves it for every command, `config` and `up`
 # included. Set it to the same commit's pi overlay, e.g.
-#   BASE_IMAGE=stash-backend:main-d5ea265c-pi docker compose -p stash ... config --quiet
+#   BASE_IMAGE=stash-backend:main-bb4a8eba-pi docker compose -p stash ... config --quiet
 #
-# PINNED 2026-12-18 UTC to `d5ea265c`, trunk's tip, built from a tree detached at exactly it by the
-# runbook. Both hexes name that one commit. What this window carries over the previous pin (`d7d58a39`,
-# earlier today): STAS-561 -- the drain fan-out in curation_service and agent_schedules, plus its
-# drain fan-out test. Two commits (the pin record for d7d58a39 and the STAS-561 merge), four files.
+# PINNED 2026-12-22 UTC to `bb4a8eba`, trunk's tip, built from a tree detached at exactly it by the
+# runbook. Both hexes name that one commit. What this window carries over the previous pin (`d5ea265c`,
+# 2026-12-18): STAS-567 -- single-phase drain parts route through the curator's own model and pin
+# (digest_turn_model shared by run_digest_phase and the endpoint gauge). One commit, three files.
 #
 # This window moves the founder database ZERO revisions: no file under backend/migrations/versions/
 # changed between the pins; both read single head `0282` and the founder database already sits at
@@ -42,23 +42,25 @@
 # previous pair.
 #
 # Proof, on a copy of the founder's own database and never on the founder's database: the fresh dump
-# (`pg_dump -Fc`, 1.6 GB, rc 0) restored `-j 4` into a pgvector/pg16 container this deploy owned; the
-# copy reads stamp `0282`. Booting the candidate against it ran NO `Running upgrade` lines (stamp
-# already at head), answered `/health` 200 `{"status":"ok"}`, and logged zero error/traceback/exception
-# lines. The golden diff against head `0282` carries over unchanged from the `d7d58a39` proof taken
-# hours earlier in the same window: migration files are byte-identical between the pins and the
-# inventory there read 2739 objects each, ZERO in both directions.
+# (`pg_dump -Fc`, 1.77 GB, rc 0, 146 tables) restored `-j 4` into the pgvector/pg16 container
+# stas-567-test-pg (stash database created for this proof); the copy reads stamp `0282`. Booting the
+# candidate against it ran NO `Running upgrade` lines (stamp already at head), answered `/health` 200
+# `{"status":"ok"}`, and logged zero error/traceback/exception lines. Row counts before and after the
+# boot are identical: agents 33, pages 2840, page_edits 13349, history_events 1313797. The golden
+# diff against head `0282` carries over unchanged: no file under backend/migrations/ differs between
+# the pins, so the inventory is the one measured at the d5ea265c proof.
 # `X-Stash-Cli-Latest` stays `0.1.498` at this commit, so `docker inspect` lane by lane is the
 # reading that measures the claim.
 #
 # This cutover starts six lanes on
-# `main-d5ea265c`: backend, worker, heavy-worker, viz-worker, beat and frontend. `sync-worker` is
+# `main-bb4a8eba`: backend, worker, heavy-worker, viz-worker, beat and frontend. `sync-worker` is
 # pinned to the same commit in this file but left running on its prior image (it carries a backlog
-# the runbook says not to restart casually); it picks up `d5ea265c` whenever it is next recycled.
+# the runbook says not to restart casually); it picks up `bb4a8eba` whenever it is next recycled.
 # `viz-worker` is recreated because beat publishes into `viz` whether or not a consumer is up.
 #
-# The dump, the restore log and the proof cluster (island copy plus both goldens) sit outside this
-# repo under /data2/stash-deploy-proof; the throwaway redis and candidate container were removed.
+# The dump, build log and restore log sit outside this repo under /data2/stas567-deploy; the proof
+# containers (stas-567-test-pg stash database, deploy-proof-redis, deploy-proof-candidate) are removed
+# after the readings below.
 #
 # Post-cutover readings taken at the pin are carried by the commit that wrote these two hexes -
 # `refs/heads/deploy/main` itself is moved by an `update-ref`, which leaves a reflog row and no
@@ -72,34 +74,34 @@
 
 services:
   backend:
-    image: stash-backend:main-d5ea265c-pi
+    image: stash-backend:main-bb4a8eba-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   worker:
-    image: stash-backend:main-d5ea265c-pi
+    image: stash-backend:main-bb4a8eba-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   heavy-worker:
-    image: stash-backend:main-d5ea265c-pi
+    image: stash-backend:main-bb4a8eba-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   sync-worker:
-    image: stash-backend:main-d5ea265c-pi
+    image: stash-backend:main-bb4a8eba-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   viz-worker:
-    image: stash-backend:main-d5ea265c-pi
+    image: stash-backend:main-bb4a8eba-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   beat:
-    image: stash-backend:main-d5ea265c-pi
+    image: stash-backend:main-bb4a8eba-pi
     environment:
       CURATOR_MAX_PASS_INPUT_CHARS: 8192 # deployment default; per-lane overrides live on agents.max_pass_input_chars
 
   frontend:
-    image: stash-frontend:main-d5ea265c
+    image: stash-frontend:main-bb4a8eba
