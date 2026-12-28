@@ -164,17 +164,25 @@ LOCAL_THINKING_FORMAT_HINT = "thinking_format must be one of: " + ", ".join(
 # ceiling is derived from it instead of being a second constant that can disagree with
 # the first. Each figure names where it came from, because a bare number in a comment
 # about measurements is a claim nobody owns:
-#   OUTPUT_CEILING_TOKENS -- the value Stash already shipped, held there on purpose.
-#     Raising it is refused by an empty feasible set on record (STAS-455 /
-#     `step2-ceiling-decision`, which measured that deployment's wall-feasible maximum
-#     below the smallest ceiling it considered workable) and stays the operator's call.
-#     Those are that record's figures, cited by card and document key, not this card's.
+#   settings.LOCAL_OUTPUT_CEILING_TOKENS -- deployment-configurable (STAS-570): the
+#     ceiling a local turn may spend. The default is the 8192 Stash shipped; raising
+#     it is per-deployment operator config via env, never by editing code. The
+#     operator raised the founder box's value 2026-12-28 per STAS-569: part turns
+#     died with finish_reason=length, output=1 / reasoning=8191/8192, and that box
+#     now serves Mistral, where the Qwen `enable_thinking` knob is structurally
+#     unavailable (HTTP 400 "chat_template is not supported for Mistral tokenizers")
+#     — so the ceiling is the lever. The history stays on record beside it: raising
+#     the ceiling was once refused by an empty feasible set (STAS-455 /
+#     `step2-ceiling-decision`, which measured that deployment's wall-feasible
+#     maximum below the smallest ceiling it considered workable); the 2026-12-28
+#     operator decision supersedes that record for the founder deployment via env,
+#     not by editing code. Those are that record's figures, cited by card and
+#     document key, not this card's.
 #   ANSWER_ROOM_TOKENS -- the output a reasoning phase is not allowed to take. The same
 #     figure is pi's own `MIN_ANSWER_TOKENS` in the arithmetic STAS-455 /
 #     `step2-ceiling-decision` cites: corroboration by key, not a measurement taken here.
 #   MIN_CONTEXT_WINDOW_TOKENS -- arithmetic rather than a figure: two answer rooms, so
 #     the derived ceiling can never fall below one answer room.
-OUTPUT_CEILING_TOKENS = 8192
 ANSWER_ROOM_TOKENS = 1024
 MIN_CONTEXT_WINDOW_TOKENS = 2 * ANSWER_ROOM_TOKENS
 
@@ -1169,10 +1177,10 @@ def _synthesized_models_json(
     the user has not stored their own models.json.
 
     The two numbers come from the endpoint's own record: `context_window` is the size its
-    owner stated for that box, and `maxTokens` is derived from it — the shipped ceiling
+    owner stated for that box, and `maxTokens` is derived from it — the configured ceiling
     where the window leaves room for it, less the answer room where it does not (see
-    OUTPUT_CEILING_TOKENS and ANSWER_ROOM_TOKENS). Neither is a property of the model id
-    or of this file any more.
+    settings.LOCAL_OUTPUT_CEILING_TOKENS and ANSWER_ROOM_TOKENS). Neither is a property of
+    the model id or of this file any more.
 
     `thinking_format` decides whether this box gets a stop-thinking declaration at all,
     and the format keys are level-independent: a box that can be told to stop thinking
@@ -1198,7 +1206,7 @@ def _synthesized_models_json(
         "contextWindow": context_window,
         # Derived, never a second constant: the ceiling a box is asked for can never
         # exceed what its own stated window leaves after the answer room.
-        "maxTokens": min(OUTPUT_CEILING_TOKENS, context_window - ANSWER_ROOM_TOKENS),
+        "maxTokens": min(settings.LOCAL_OUTPUT_CEILING_TOKENS, context_window - ANSWER_ROOM_TOKENS),
     }
     compat: dict = {
         # Ollama-style servers reject OpenAI's developer role and

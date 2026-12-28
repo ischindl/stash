@@ -88,6 +88,23 @@ def parse_local_stash_api_url() -> str | None:
     return os.getenv("LOCAL_STASH_API_URL")
 
 
+def parse_local_output_ceiling_tokens() -> int:
+    """The output ceiling a local-endpoint turn may spend (STAS-570).
+
+    A zero or negative ceiling would silently break every turn, so a bad
+    deployment value is refused at import, like every other parse_* validator
+    in this file.
+    """
+    raw = os.getenv("LOCAL_OUTPUT_CEILING_TOKENS", "8192")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError("LOCAL_OUTPUT_CEILING_TOKENS must be a whole number of tokens")
+    if value <= 0:
+        raise RuntimeError("LOCAL_OUTPUT_CEILING_TOKENS must be a positive whole number of tokens")
+    return value
+
+
 def parse_required_when_enabled(name: str, enabled: bool, enabled_name: str) -> str | None:
     value = os.getenv(name)
     if not enabled:
@@ -437,6 +454,12 @@ class Settings:
     # No default by design; `parse_local_stash_api_url` says why.
     LOCAL_STASH_API_URL: str | None = parse_local_stash_api_url()
     AGENT_TURN_TIMEOUT_SECONDS: int = int(os.getenv("AGENT_TURN_TIMEOUT_SECONDS", "600"))
+    # STAS-570: the output ceiling a local-endpoint turn may spend, derived per turn as
+    # min(this, stated window - ANSWER_ROOM_TOKENS) in agent_auth. The default keeps the
+    # shipped 8192; raising it is per-deployment operator config (founder raised it
+    # 2026-12-28 per STAS-569: the model burned the whole ceiling as reasoning before
+    # emitting an answer).
+    LOCAL_OUTPUT_CEILING_TOKENS: int = parse_local_output_ceiling_tokens()
     # How many of ONE curator's drain parts may hold a model turn at once, enforced
     # per endpoint identity rather than per process (STAS-461). Three is measured, not
     # guessed: on the founder box's 2026-11-15 rounds, N=3 served 13,5 tok/s with

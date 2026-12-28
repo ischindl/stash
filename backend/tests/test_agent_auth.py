@@ -220,7 +220,7 @@ async def test_local_endpoint_with_key_runs_pi(monkeypatch):
 @pytest.mark.parametrize(
     ("declared_window", "expected_max_tokens"),
     [
-        # The ceiling is min(OUTPUT_CEILING_TOKENS, window - ANSWER_ROOM_TOKENS) at
+        # The ceiling is min(settings.LOCAL_OUTPUT_CEILING_TOKENS, window - ANSWER_ROOM_TOKENS) at
         # three different shapes of box: one smaller than the ceiling, which gets a
         # ceiling it can actually serve; one larger, which keeps the shipped ceiling
         # untouched; and the smallest window accepted at all, left with exactly one
@@ -236,6 +236,9 @@ async def test_the_window_an_endpoint_states_becomes_the_pair_its_turn_carries(
     """The provider file names the window its owner stated and a ceiling derived from
     it, instead of one pair for every box that has ever existed."""
     monkeypatch.setattr(settings, "AGENT_EXEC_MODE", "sprites")
+    # Pin the ceiling so the three cases assert the shipped default deterministically,
+    # independent of any ambient LOCAL_OUTPUT_CEILING_TOKENS (STAS-570).
+    monkeypatch.setattr(settings, "LOCAL_OUTPUT_CEILING_TOKENS", 8192)
 
     async def cred(_uid, _provider=None):
         return {
@@ -259,6 +262,55 @@ async def test_the_window_an_endpoint_states_becomes_the_pair_its_turn_carries(
 
     # Exact equality, because the shape IS the contract: a dropped key, an extra one,
     # or the pair this file used to hardcode is a different request to the box.
+    assert models["providers"]["local"]["models"] == [
+        {
+            "id": "qwen2:7b",
+            "contextWindow": declared_window,
+            "maxTokens": expected_max_tokens,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared_window", "expected_max_tokens"),
+    [
+        # A raised ceiling reaches the wire on a box large enough to serve it...
+        (150_000, 32768),
+        # ...and the window clamp still binds on a small box: min() is unchanged.
+        (4096, 3072),
+    ],
+)
+async def test_the_configured_ceiling_changes_the_synthesized_max_tokens(
+    monkeypatch, declared_window, expected_max_tokens
+):
+    """STAS-570: the ceiling is a deployment setting, not a constant — raising it
+    reaches the wire, and the window clamp still binds on small boxes."""
+    monkeypatch.setattr(settings, "AGENT_EXEC_MODE", "sprites")
+    monkeypatch.setattr(settings, "LOCAL_OUTPUT_CEILING_TOKENS", 32768)
+
+    async def cred(_uid, _provider=None):
+        return {
+            "provider": "local",
+            "kind": "endpoint",
+            "secret": json.dumps(
+                {
+                    "base_url": "http://host:11434/v1",
+                    "model": "qwen2:7b",
+                    "api_key": None,
+                    "thinking": "off",
+                    "thinking_format": "none",
+                    "context_window": declared_window,
+                }
+            ),
+        }
+
+    monkeypatch.setattr(agent_auth, "_get_credential", cred)
+    auth = await agent_auth.resolve(uuid.uuid4())
+    models = json.loads(auth.files["/home/sprite/.pi/agent/models.json"])
+
+    # Exact equality, same contract as the derivation test: the raised setting is the
+    # value the wire carries, and the clamp arithmetic is untouched.
     assert models["providers"]["local"]["models"] == [
         {
             "id": "qwen2:7b",
