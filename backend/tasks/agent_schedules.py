@@ -941,7 +941,18 @@ async def _run_drain_part(agent: dict, part_id: str, read_position, slot_to, met
         # ahead of the identity and gauge checks. The overrides the turn's `row`
         # carries (curated_through et al) feed none of its inputs, so `agent`
         # prices identically to the old post-turn call.
-        pass_budget = await curation_service.drain_budget_of(agent)
+        try:
+            pass_budget = await curation_service.drain_budget_of(agent)
+        except Exception:
+            # The pricing gate raises here by design, before any spend: a wall that
+            # cannot buy the cheapest pass plus its commit is a ceiling problem, not a
+            # crash. The claim this dispatch took at the top of the body would
+            # otherwise stand for its whole horizon and hold the slot out of the next
+            # dispatch — the same stall the `guard=endpoint_pressure` release exists
+            # to avoid. Hand the claim back and let the original error reach the
+            # worker unchanged; the refusal is the record, not a successful run.
+            await _release_part_claim(agent_id, part_id)
+            raise
         # The passability probe (STAS-561): a window with events but no part this
         # budget can carry forfeits through its impassable front instant instead of
         # spending a turn on a feed that hands out nothing. The empty-window

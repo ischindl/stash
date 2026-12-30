@@ -247,6 +247,29 @@ def test_a_wall_that_cannot_pay_for_a_commit_refuses_naming_the_rate():
     assert "1024 characters" in message
 
 
+def test_the_intake_wall_cannot_buy_the_cheapest_pass_at_the_poisoned_rate():
+    """STAS-572's measured case, pinned as arithmetic so no pricing change can silently
+    alter the gate's message or its wall invariant.
+
+    The founder rows: a 1440 s ceiling minus the 30 s commit reserve gives the 1410 s
+    run wall; the mixed-unit sample filed as 34 characters over a 220.148 s tool-loop
+    phase prices the character at 6.47494 s; the loader's smallest batch is 1024
+    characters. The gate must name every one of those numbers: 1024 * 6.47494 =
+    6630.33856 s for the batch alone, plus the 30 s reserve, so a wall must reach
+    6660.33856 s — far beyond the 1800 s hard worker ceiling, which is why the remedy
+    is the sample's removal and never a raised wall.
+    """
+    with pytest.raises(ValueError, match="cannot buy the cheapest pass") as refused:
+        curation.input_budget(1410, 6.47494, max_chars=8192)
+    message = str(refused.value)
+    assert "wall of 1410s" in message
+    assert "1024 characters" in message
+    assert "6630.3" in message, "the smallest batch's own cost, before the reserve"
+    assert "6.47494s per character" in message
+    assert "needs 30s of its own" in message
+    assert "reach 6660.3s" in message, "batch plus reserve: the wall the gate demands"
+
+
 @pytest.mark.asyncio
 async def test_a_budget_below_the_smallest_document_names_both_numbers():
     """A caller that hands the loader a budget smaller than one slice gets an error, not

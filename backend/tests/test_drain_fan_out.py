@@ -1032,6 +1032,125 @@ async def test_a_full_gauge_declines_the_part_naming_guard_size_and_limit(
 
 
 @pytest.mark.asyncio
+async def test_a_part_priced_above_its_wall_refuses_before_the_endpoint_and_hands_the_claim_back(
+    client: AsyncClient, pool, monkeypatch, part_env
+):
+    """STAS-572's reproduction at body level, and the claim-hygiene half of its remedy.
+
+    A personal planned-drain part whose wall cannot buy the cheapest pass at the priced
+    rate refuses BEFORE the endpoint is dialed. The priced rate is the mixed-unit sample
+    the provenance read named — 34 characters over a 220.148 s tool-loop phase, 6.47494 s
+    per character — and the wall is the row's own 1410 s (a 1440 s ceiling minus the 30 s
+    commit reserve); the gate's arithmetic is pinned in
+    `test_curator_pass_calibration`. Here the subjects are the call order and the claim:
+    no endpoint identity, no gauge member, no digest turn, and the slot's
+    `claim_expires_at` comes back to NULL so the next dispatch can resume the slot at
+    once instead of waiting out the claim horizon. The ValueError itself escapes
+    unchanged — the refusal is the worker's record, not a successful run.
+    """
+    from backend.services import curator_calibration, scoped_curation_service
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    curator = await _digest_curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+    await _push_events(client, key, [_turn("w1", "work", OLD + timedelta(hours=1))])
+
+    async def no_workspace(_):
+        return None
+
+    async def route_key(_agent):
+        return "local:internal"
+
+    async def poisoned_price(_key):
+        return 6.47494, "diagnostic"
+
+    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", no_workspace)
+    monkeypatch.setattr(curator_calibration, "key_from_configuration", route_key)
+    monkeypatch.setattr(curator_calibration, "price", poisoned_price)
+    monkeypatch.setattr(agent_service, "run_wall_seconds", lambda *_a: 1410)
+
+    def endpoint_must_not_be_dialed(*_a, **_k):
+        raise AssertionError("the pricing gate refused before the endpoint was dialed")
+
+    monkeypatch.setattr(agent_schedules, "_part_endpoint_identity", endpoint_must_not_be_dialed)
+    monkeypatch.setattr(agent_schedules, "_part_gauge_admit", endpoint_must_not_be_dialed)
+    monkeypatch.setattr(agent_schedules, "_part_digest_turn", endpoint_must_not_be_dialed)
+
+    with pytest.raises(ValueError, match="cannot buy the cheapest pass") as refused:
+        await agent_schedules._run_curator_part(agent_id, first, metered=False)
+
+    message = str(refused.value)
+    for number in (
+        "wall of 1410s",
+        "1024 characters",
+        "6630.3",
+        "6.47494s per character",
+        "needs 30s of its own",
+        "reach 6660.3s",
+    ):
+        assert number in message, message
+
+    assert part_env.digest_calls == [], "the refusal spent a model turn"
+    assert part_env.redis.zsets == {}, "the refusal touched the endpoint gauge"
+
+    stored = await _stored(pool, agent_id)
+    slot = stored["drain_cursor"]["parts"][first]
+    assert slot["state"] == "open" and slot["through"] is None
+    assert slot["claim_expires_at"] is None, (
+        "the pricing refusal left the slot's claim standing for its whole horizon, "
+        "which would hold the slot out of the next dispatch"
+    )
+    assert stored["last_run_outcome"] is None, "a refusal before any spend resolves nothing"
+
+
+@pytest.mark.asyncio
+async def test_a_part_at_the_post_purge_price_dials_the_endpoint_and_advances_its_slot(
+    client: AsyncClient, pool, monkeypatch, part_env
+):
+    """The migrated state at body level: with the mixed-unit row gone, the window's
+    maximum is the honest 0.03677 s per character (the 205.25 s over 8 192 characters
+    row) and the same 1410 s wall buys the 8 192-character clamp — the gate needs only
+    1024 * 0.03677 + 30 = 67.7 s — so the part dials the endpoint, runs its digest
+    turn, and advances its own slot. No pre-endpoint ValueError occurs, and the slot
+    claim is consumed by the commit rather than handed back.
+    """
+    from backend.services import curator_calibration, scoped_curation_service
+    from backend.tasks import agent_schedules
+
+    key, uid = await _register(client)
+    curator = await _digest_curator(client, pool, uid)
+    agent_id = UUID(curator["id"])
+    cursor, (first, _second) = _cut_cursor(OLD, 24, 2)
+    await _seed_drain(pool, agent_id, drain_derived_through(cursor), cursor)
+    await _push_events(client, key, [_turn("w1", "work", OLD + timedelta(hours=1))])
+
+    async def no_workspace(_):
+        return None
+
+    async def route_key(_agent):
+        return "local:internal"
+
+    async def honest_price(_key):
+        return 0.03677, "measured"
+
+    monkeypatch.setattr(scoped_curation_service, "workspace_for_agent", no_workspace)
+    monkeypatch.setattr(curator_calibration, "key_from_configuration", route_key)
+    monkeypatch.setattr(curator_calibration, "price", honest_price)
+    monkeypatch.setattr(agent_service, "run_wall_seconds", lambda *_a: 1410)
+
+    await agent_schedules._run_curator_part(agent_id, first, metered=False)
+
+    assert len(part_env.digest_calls) == 1, "the part never dialed its digest turn"
+    stored = await _stored(pool, agent_id)
+    slot = stored["drain_cursor"]["parts"][first]
+    assert slot["state"] == "done" and slot["through"] == (OLD + timedelta(hours=24)).isoformat()
+    assert stored["last_run_outcome"] == "ran"
+
+
+@pytest.mark.asyncio
 async def test_an_empty_window_earns_its_edge_without_a_model_turn(
     client: AsyncClient, pool, monkeypatch, part_env
 ):
